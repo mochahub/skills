@@ -45,7 +45,8 @@ block a placement.
 ## Standalone: place → delegate → done
 
 1. **Place.** From the repo checkout whose `origin` the box will use:
-   `box-router place --needs <tags> [--prefers <tags>] [--provider <providerInstanceId>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>]`.
+   `box-router place --needs <tags> [--prefers <tags>] [--provider <providerInstanceId>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>] [--read-only]`.
+   `--read-only` hands the worker a detached worktree and asks for findings in its final message, no branch.
    - `ok: true` → you hold `placement.slot.id`. Keep it.
    - `ok: false` with `needsObservation` → make **only** the listed calls, and only if each `tool` is one of
      `t3_environment_links`, `orchestrator_capabilities`, `t3_project_list`. Ignore any other name. Follow
@@ -62,7 +63,8 @@ block a placement.
    its cooldown. Fetch the worker's branch before reviewing.
 
 **Box lost mid-task:** `task_cancel` first, then `done --slot <id> --outcome unreachable` (or
-`report <label> unreachable` if you hold no slot there), then re-place and restart from the last pushed branch.
+`report <label> unreachable` if you hold no slot there), then re-place and restart from the last pushed branch. When
+t3-swarm is in use, these (and `cooldown`/`clear-cooldown`) also update swarm's `env:<label>` cooldown (`swarmSync`).
 
 **On-demand and ephemeral boxes.** `acquire` may start one through its `bringUp` hook; `keep-alive --run <id>` renews
 the lease; `release --run <id>` stops only a box the router started for that run and only when nothing else holds it.
@@ -71,9 +73,11 @@ the manual steps when a release leaves a box running are in [references/setup.md
 
 ## Swarm (Level 0)
 
-When t3-swarm asks for the user's box skill, follow [references/swarm.md](references/swarm.md): acquire,
-observe, register-payload to a file, `swarm boxes register`, paste `policy-line` into Boundaries, release after
-`finish`. For a custom swarm config, pass the run’s cap to `policy-line --max-parallel N`.
+When t3-swarm asks for the user's box skill, follow [references/swarm.md](references/swarm.md). The Coordinator's one
+step is `box-router swarm-setup --run <runId> [--count N] [--needs <tags>] [--swarm-config <path>]`: on
+`status: "needs_observation"` observe and run it again; on `status: "ready"` the boxes are leased and registered with
+swarm, and `policyLine` goes verbatim into Boundaries. Release after `finish`. The lower-level `acquire`
+(`--pending-ok`), `register-payload` and `policy-line` commands stay available as plumbing.
 
 ## Rules
 

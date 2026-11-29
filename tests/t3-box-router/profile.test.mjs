@@ -20,7 +20,7 @@ import {
   pruneDiscovered,
   unprofiledBoxes,
 } from "../../skills/t3-box-router/scripts/profile.mjs";
-import { probeMachine, parseAttestations, realHost } from "../../skills/t3-box-router/scripts/probe.mjs";
+import { probeMachine, parseAttestations, realHost, PROBE_COMMANDS } from "../../skills/t3-box-router/scripts/probe.mjs";
 import { validateConfig, normalizeState, pruneState, emptyState } from "../../skills/t3-box-router/scripts/store.mjs";
 import { parseArgv, UsageError } from "../../skills/t3-box-router/scripts/cli.mjs";
 import { proposeLabel, parseT3EnvironmentList, applyObservationsDetailed } from "../../skills/t3-box-router/scripts/facts.mjs";
@@ -182,7 +182,18 @@ test("the real host view reads only allowlisted environment variables", () => {
   const src = fs.readFileSync(path.join(root, "skills/t3-box-router/scripts/probe.mjs"), "utf8");
   const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   assert.doesNotMatch(code, /from "\.\//, "probe.mjs must stay self-contained");
-  assert.doesNotMatch(code, /child_process|keychain|\.ssh|gh auth|security find|fetch\(/);
+  assert.doesNotMatch(code, /keychain|\.ssh|gh auth|security find|fetch\(/);
+  // Programs run only through realHost().run: one execFileSync call over the fixed PROBE_COMMANDS table, no shell.
+  assert.deepEqual(code.match(/child_process/g), ["child_process"]);
+  assert.match(code, /^import \{ execFileSync \} from "node:child_process";$/m);
+  assert.equal(code.match(/execFileSync/g).length, 2, "one import and one call");
+  assert.doesNotMatch(code, /\bspawn|\bexecSync\b|\bexecFile\(|\bexec\(\s*["'`]|shell:/);
+  assert.deepEqual(JSON.parse(JSON.stringify(PROBE_COMMANDS)), {
+    pil: ["python3", "-c", "import PIL"],
+    numpy: ["python3", "-c", "import numpy"],
+    vram: ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+  });
+  assert.equal(realHost().run("rm"), null, "only table keys run");
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -505,4 +516,85 @@ test("concurrent apply-probe runs serialize under the lock and keep both writes"
   const raw = JSON.parse(fs.readFileSync(f.configPath, "utf8"));
   assert.deepEqual(Object.keys(raw.machines).sort(), ["box-a", "box-b", "box-c", "box-d", "home-box"]);
   for (const l of ["a", "b", "c", "d"]) assert.equal(raw.machines[`box-${l}`].profile.environmentId, `env-${l}`);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Box tools (P0-E) and GPU telemetry (P1-5)
+
+function runningHost(opts = {}, results = {}) {
+  const host = fakeHost(opts);
+  host.calls = [];
+  host.run = (key) => {
+    host.calls.push(key);
+    return results[key] ?? null;
+  };
+  return host;
+}
+
+test("probeMachine reports Python, media and search tools, running only the fixed import checks", () => {
+  const host = runningHost(
+    { executables: ["/usr/bin/python3", "/usr/bin/uv", "/opt/bin/convert", "/usr/bin/rg"] },
+    { pil: { ok: true, stdout: "" }, numpy: { ok: false, stdout: "" } },
+  );
+  const r = probeMachine({ host, now: NOW });
+  assert.deepEqual(r.extraTools, { pil: true, numpy: false, uv: true, magick: true, rg: true });
+  assert.deepEqual(host.calls.sort(), ["numpy", "pil"]);
+  for (const key of host.calls) assert.ok(Object.hasOwn(PROBE_COMMANDS, key));
+  const probe = sanitizeProbe(r).probe;
+  assert.deepEqual(probe.extraTools, r.extraTools);
+  const tags = profileTags(probe);
+  for (const t of ["pil", "uv", "magick", "rg"]) assert.ok(tags.includes(t), t);
+  assert.equal(tags.includes("numpy"), false);
+
+  // Without python3 on PATH nothing runs, and every tool is reported absent.
+  const bare = runningHost();
+  assert.deepEqual(probeMachine({ host: bare }).extraTools, { pil: false, numpy: false, uv: false, magick: false, rg: false });
+  assert.deepEqual(bare.calls, []);
+});
+
+test("probeMachine reads free VRAM from nvidia-smi or amdgpu sysfs, and the Linux boot ID", () => {
+  const boot = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+  const nv = runningHost(
+    { dirs: { "/proc/driver/nvidia/gpus": ["0000:01:00.0", "0000:02:00.0"] }, executables: ["/usr/bin/nvidia-smi"], texts: { "/proc/sys/kernel/random/boot_id": `${boot}\n` } },
+    { vram: { ok: true, stdout: "1200\n23000\n" } },
+  );
+  const r = probeMachine({ host: nv, now: NOW });
+  assert.deepEqual(r.gpu, { count: 2, vendor: "nvidia", freeVramMb: 23000 });
+  assert.equal(r.bootId, boot);
+  assert.ok(nv.calls.includes("vram"));
+  const probe = sanitizeProbe(r).probe;
+  assert.equal(probe.gpu.freeVramMb, 23000);
+  assert.equal(probe.bootId, boot);
+
+  // Unexpected nvidia-smi output is dropped, not guessed at.
+  const odd = runningHost({ dirs: { "/proc/driver/nvidia/gpus": ["0"] }, executables: ["/usr/bin/nvidia-smi"] }, { vram: { ok: true, stdout: "[N/A]\n" } });
+  assert.deepEqual(probeMachine({ host: odd }).gpu, { count: 1, vendor: "nvidia" });
+
+  const amd = runningHost({
+    dirs: { "/sys/class/drm": ["card0"] },
+    texts: { "/sys/class/drm/card0/device/vendor": "0x1002\n", "/sys/class/drm/card0/device/mem_info_vram_total": String(16 * 2 ** 30), "/sys/class/drm/card0/device/mem_info_vram_used": String(4 * 2 ** 30) },
+  });
+  assert.deepEqual(probeMachine({ host: amd }).gpu, { count: 1, vendor: "amd", freeVramMb: 12288 });
+  assert.deepEqual(amd.calls, [], "sysfs needs no program");
+});
+
+test("sanitizeProbe rejects bad telemetry by field name and keeps old profiles unchanged", () => {
+  for (const [over, field] of [
+    [{ gpu: { count: 1, vendor: "nvidia", freeVramMb: -1 } }, "gpu.freeVramMb"],
+    [{ gpu: { count: 1, vendor: "nvidia", freeVramMb: CANARY } }, "gpu.freeVramMb"],
+    [{ bootId: CANARY }, "bootId"],
+    [{ extraTools: { pil: CANARY } }, "extraTools.pil"],
+    [{ extraTools: CANARY }, "extraTools"],
+  ]) {
+    const r = sanitizeProbe(report(over));
+    assert.equal(r.ok, false);
+    assert.ok(r.fields.includes(field), JSON.stringify(r.fields));
+    assert.equal(JSON.stringify(r).includes(CANARY), false);
+  }
+  const plain = sanitizeProbe(report()).probe;
+  assert.equal("extraTools" in plain, false);
+  assert.equal("bootId" in plain, false);
+  assert.deepEqual(plain.gpu, { count: 1, vendor: "nvidia" });
+  const stored = readStoredProfile({ environmentId: "env-1", profiledAt: iso(NOW), ...sanitizeProbe(report({ gpu: { count: 1, vendor: "nvidia", freeVramMb: 512 } })).probe });
+  assert.equal(stored.profile.gpu.freeVramMb, 512);
 });

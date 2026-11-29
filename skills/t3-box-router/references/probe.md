@@ -74,11 +74,19 @@ box without the skill installed. It is read-only. It reads:
 - the OS, the architecture, the CPU count and the total memory;
 - whether specific files exist;
 - whether specific programs are on `PATH`;
+- AMD free VRAM from `/sys/class/drm/card<N>/device/mem_info_vram_*`, and the Linux boot ID from
+  `/proc/sys/kernel/random/boot_id`;
 - a fixed list of environment variables (`PATH`, `PATHEXT`, `HOME`, `DISPLAY`, `WAYLAND_DISPLAY`, `ANDROID_HOME`,
   `ANDROID_SDK_ROOT`, `DEVELOPER_DIR`).
 
-It runs no programs, makes no network requests and writes nothing. It never looks for credentials, environment files,
-key stores or sign-ins.
+It runs only three fixed commands (`PROBE_COMMANDS` in the script), without a shell, with a 5 s timeout and only `PATH`
+and `HOME` in their environment: `python3 -c "import PIL"` and `python3 -c "import numpy"` (exit status only, and only
+when `python3` is on `PATH`), and `nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits` (numbers only, on an
+NVIDIA box). It makes no network requests and writes nothing. It never looks for credentials, environment files, key
+stores or sign-ins.
+
+Besides `tools`, the report has `extraTools` (`pil`, `numpy`, `uv`, `magick` for `magick` or `convert`, `rg`: presence
+only), and when it could read them `gpu.freeVramMb` (the largest free VRAM of one GPU, in MiB) and `bootId`.
 
 ## Owner attestations (cred: and secret: only)
 
@@ -125,6 +133,7 @@ Profile tags:
 - `ram-<N>g`, where N is the nominal size (31.2 GB reports as `ram-32g`);
 - `display` and `virtual-display` (Xvfb);
 - `xcode`, `ios-sim`, `android-sdk`, `godot`, `docker` and `gh` when found;
+- `pil`, `numpy`, `uv`, `magick` and `rg` when found (`extraTools`);
 - each attestation that is `true`.
 
 A stale profile keeps contributing its tags until it is replaced; staleness only puts the box in
@@ -132,3 +141,12 @@ A stale profile keeps contributing its tags until it is replaced; staleness only
 `warnings`. A profile recorded for a different `environmentId` is ignored the same way.
 
 Set the TTL with `defaults.probeTtlDays` (default 7).
+
+## GPU memory at placement
+
+A task that needs `gpu`, `gpu-nvidia` or `gpu-amd` skips a machine whose profile reports `gpu.freeVramMb` below
+`defaults.minGpuFreeVramMb` (default 2048; 0 turns the check off), with the reason
+`Insufficient free GPU VRAM (<free> MB < <min> MB)`. Free VRAM changes minute to minute, so the reading counts only for
+`defaults.gpuTelemetryTtlMinutes` (default 60) after `profiledAt`; an older reading, or none, never blocks. Re-probe a GPU
+box before a GPU-heavy run to refresh it. `bootId` is recorded for the operator: a new value means the box rebooted
+since the last probe.

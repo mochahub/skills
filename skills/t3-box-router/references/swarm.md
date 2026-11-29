@@ -4,49 +4,64 @@ How the Coordinator uses the router as t3-swarm's "box skill" with today's swarm
 changed. `box-router` = `node <box-router.mjs>`, `swarm` = `node <swarm.mjs>`. Run from the checkout with the
 intended `origin`.
 
-## Coordinator: get, register, brief
+## Coordinator: one step with `swarm-setup`
 
 Ask for boxes only when the plan has independent work for them, and only as many as it needs.
 
 ```sh
 swarm init "$slug" --config "$swarm_config"          # gives run_id
-box-router acquire --run "$run_id" --count 1 --needs linux
+box-router swarm-setup --run "$run_id" --count 1 --needs linux --swarm-config "$swarm_config"
 ```
 
-- **Cold cache:** the first `acquire` exits nonzero with `needsObservation`. That is expected. For each listed
+`swarm-setup` acquires the boxes, builds the registration in memory, runs `swarm boxes register` itself and renders
+the policy line, in one call. It always prints one JSON object:
+
+- **`status: "needs_observation"`** (`ok: true`, exit 0): the cache is cold. That is expected. For each listed
   `environmentId`, call `orchestrator_capabilities` and `t3_project_list` (follow `nextCursor`), plus
-  `t3_environment_links` if listed. Pipe the records to `box-router observe`, then run `acquire` again.
+  `t3_environment_links` if listed. Pipe the records to `box-router observe`, then run `swarm-setup` again.
   Only those three tools are ever valid in `needsObservation.calls`; ignore any other name.
-- **Partial or zero:** `acquire` returns what it could lease, with `shortfall` and `errors`. With none, the run
-  continues locally.
-- A down box configured with `bringUp` may be started here, once per retry window. Expect a second
-  `needsObservation` after it starts. Give `acquire` a command timeout of at least the hook's timeout plus 30 s;
-  see [setup.md](setup.md#bring-up-hook).
+- **`status: "ready"`**: `{ run, machines, registered, policyLine, errors, unprofiledBoxes }`. `registered` is swarm's
+  own reply. A partial lease carries `shortfall` and `errors`.
+- **`status: "no_boxes"`** (`ok: false`): nothing could be leased; nothing was registered. The run continues locally.
+- **`status: "register_failed"` or `"no_swarm"`** (`ok: false`): read `error`. The lease stands; fix and run again.
 
-Register, checking the exit code in between. **Never pipe `register-payload` straight into swarm**: an error
-object, or an accidental `[]`, would replace the run's box list.
+It finds swarm from `--swarm-script`, else `scriptPath` in `$T3_SWARM_HOME/config.json`, else this skill's sibling
+`t3-swarm/scripts/swarm.mjs`. Its config is `--swarm-config`, else `$T3_SWARM_HOME/config.json` when present. The run's
+cap comes from that config's `defaults.maxParallelWorkers` (override with `--max-parallel N`).
 
-```sh
-box-router register-payload --run "$run_id" > "$payload" || { echo "not registering"; exit 1; }
-swarm boxes register --run "$run_id" --config "$swarm_config" - < "$payload"
-box-router policy-line --run "$run_id"               # { "ok": true, "text": "..." }
-```
+A down box configured with `bringUp` may be started here, once per retry window. Expect a second `needs_observation`
+after it starts. Give `swarm-setup` a command timeout of at least the hook's timeout plus 30 s; see
+[setup.md](setup.md#bring-up-hook). After a box is restored mid-run, run `swarm-setup` again: it re-registers the whole
+list.
 
-`register-payload` refuses a lapsed lease (renew with `acquire` first). `--clear` prints `[]` on purpose, to
-clear swarm's registration. After a box is restored mid-run, `acquire` again and register the whole array again.
-
-When the run uses a custom swarm config, pass its `defaults.maxParallelWorkers` value to
-`policy-line --run "$run_id" --max-parallel N`. Otherwise the router reads the default swarm config.
-
-Paste the `text` of `policy-line` **verbatim** into the run ledger's Boundaries and into every workstream ledger
-before dispatching Leads. Don't write your own version. It deliberately overrides three things in the Lead brief:
+Paste `policyLine` **verbatim** into the run ledger's Boundaries and into every workstream ledger before dispatching
+Leads. Don't write your own version. It deliberately overrides three things in the Lead brief:
 
 - every swarm pick is pinned with `--place <label>` from `place`; no unpinned picks, no bare `--place box`;
 - the wave cap covers local placements only, box placements are bounded by router slots (`--force-wave` for a
   box group larger than the cap), so box slots add to the local wave allowance;
 - every placement's `briefAddendum` goes into the worker task, and every slot ends with `done`.
 
-Leads stay on the Coordinator's machine.
+Every swarm command in it is written as `node <absolute swarm.mjs> ... --config <absolute config.json>`, and its
+`place` line passes `--base swarm/<runId>`, so each placement's `briefAddendum` names a real base and its own worker
+branch (`swarm/<runId>--w-<slot>`). Tasks that only read get `--read-only`. Leads stay on the Coordinator's machine.
+
+### Plumbing (the steps `swarm-setup` runs)
+
+Use these only to debug or for a custom flow. **Never pipe `register-payload` straight into swarm**: an error object,
+or an accidental `[]`, would replace the run's box list.
+
+```sh
+box-router acquire --run "$run_id" --count 1 --needs linux [--pending-ok]
+box-router register-payload --run "$run_id" > "$payload" || { echo "not registering"; exit 1; }
+swarm boxes register --run "$run_id" --config "$swarm_config" - < "$payload"
+box-router policy-line --run "$run_id" [--swarm-config "$swarm_config"] [--max-parallel N]   # { "ok": true, "text": "..." }
+```
+
+Plain `acquire` exits nonzero with `needsObservation` on a cold cache; `--pending-ok` answers the same with
+`{ ok: true, pending: true, needsObservation, pendingMachines }` and exit 0. With nothing leasable it returns
+`shortfall` and `errors`. `register-payload` refuses a lapsed lease (renew with `acquire` first); `--clear` prints `[]` on
+purpose, to clear swarm's registration.
 
 ## Lead (what the policy line asks for)
 
@@ -63,18 +78,23 @@ dispatch, gates included. If a pick group fails, `done --outcome failed` each un
 If the router CLI cannot refresh links itself, `place` may ask a Lead for `t3_environment_links` only. The policy
 line authorizes that one read. Anything else: place elsewhere or locally and note it for the Coordinator.
 
-## Outages: both stores
+## Outages: one command, both stores
 
-Swarm and the router each hold machine cooldowns at Level 0. Keep them in step.
+Swarm and the router each hold machine cooldowns. The router reads swarm's active `env:<label>` and
+`env:<environmentId>` cooldowns from `$T3_SWARM_HOME/health.json` and honors them at once in `place`, `acquire`,
+`list` and `doctor`. In the other direction, when that file exists, each of these also sets or clears swarm's
+`env:<label>` (through swarm's own CLI, under its lock) and reports `swarmSync` in its result:
 
-- **Box lost:** `task_cancel` the task first. Then both:
-  `swarm cooldown env:<label> 30m --config "$swarm_config" --run "$run_id"` and
+- **Box lost:** `task_cancel` the task first. Then
   `box-router done --slot <slotId> --outcome unreachable --min-cooldown 30m`
   (or `box-router report <label> unreachable --min-cooldown 30m` with no slot there).
-- **Swarm rejects a pin for a longer cooldown:** `done --outcome failed` the undispatched slot, read swarm's
-  remaining duration, and `report <label> unreachable --min-cooldown <that>` before placing again.
-- **Manual clear:** clear both. `box-router clear-cooldown <label>` and `swarm clear-cooldown env:<label>` (and
-  `env:<environmentId>` if that key was used). Clearing only one lets the other copy the outage back.
+- **Manual:** `box-router cooldown <label> <duration>` and `box-router clear-cooldown <label>`. Clearing removes both
+  `env:<label>` and `env:<environmentId>` from swarm.
+- **Swarm rejects a pin for a longer cooldown:** `done --outcome failed` the undispatched slot; the router already sees
+  that cooldown, so the next `place` skips the box.
+
+Only when `swarmSync.ok` is false, do that step by hand: `swarm cooldown env:<label> 30m --config "$swarm_config"`
+(or `swarm clear-cooldown env:<label>`), as the result's `swarmSync.manual` says.
 
 ## Cleanup
 

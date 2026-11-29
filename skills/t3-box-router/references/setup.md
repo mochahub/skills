@@ -9,6 +9,12 @@ For the Coordinator or a standalone top-level agent, with the user. Workers and 
   input: it names commands the router runs.
 - `state.json`: written only by the CLI (slots, leases, cooldowns, cached observations). Never edit it. If it
   stops parsing, the CLI moves it to `state.json.corrupt.<ms>` once and starts empty.
+- `history.jsonl`: one line per slot that `done` released (`slot`, `label`, `environmentId`, `run`, `outcome`,
+  `placedAt`, `doneAt`, `durationMs`), mode 600, best-effort, never read by the router. Rotate or delete it freely.
+- Swarm's cooldowns: the router reads active `env:<label>` and `env:<environmentId>` cooldowns from
+  `$T3_SWARM_HOME/health.json` (default `~/.t3/swarm/health.json`) and treats them as its own. When that file
+  exists, `done --outcome unreachable`, `report`, `cooldown` and `clear-cooldown` also set or clear `env:<label>`
+  there through swarm's own CLI and report the outcome as `swarmSync`.
 - Use one router home per Coordinator machine. Install the skill on orchestrating machines only; boxes don't need it.
 - `defaults.slotTtlMinutes` (180) is when a slot stops counting toward capacity. A task that runs longer is no
   longer counted, so raise it if typical tasks run longer than that.

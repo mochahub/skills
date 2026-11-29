@@ -7,7 +7,10 @@ A box only sees what is on `origin`. Use the first rung that fits.
 Caller, before a remote dispatch:
 
 1. Commit the base and `git push -u origin <branch>`.
-2. Place with `--base <branch> --branch <worker-branch>` so `briefAddendum` names them.
+2. Place with `--base <branch> --branch <worker-branch>` so `briefAddendum` names them. With `--run <runId>` the base
+   defaults to `swarm/<runId>` and every placement (single or `--count N`) gets its own worker branch
+   `swarm/<runId>--w-<slot>`, a sibling of the run branch; an explicit `--branch` still wins for a single placement.
+   Without `--run`, `--base` or `--branch`, the addendum keeps the `<branch>` / `<worker-branch>` placeholders.
 3. `delegate_task` with `target` from the placement and **no `isolation`** (T3 refuses `isolation: "worktree"` on a
    box). Append `briefAddendum` verbatim to the full task.
 
@@ -20,8 +23,13 @@ git worktree add ~/work/<worker-branch> -b <worker-branch> origin/<branch>   # o
 git push -u origin HEAD                                                     # wip commits too, if BLOCKED
 ```
 
-A read-only task uses `git worktree add --detach ~/work/<task> origin/<branch>` and returns findings in its final
-message. Each task gets its own branch and path. The box's shared project checkout may be stale or dirty; leave it.
+A read-only task is placed with `--read-only`: its addendum says `git worktree add --detach ~/work/<dir> origin/<branch>`,
+tells the worker not to create or push a branch, and to return findings in its final message. Each task gets its own
+branch and path. The box's shared project checkout may be stale or dirty; leave it.
+
+**Shell note.** The box's login shell may be zsh, where `$COMMIT:refs/heads/...` applies zsh's `:r` modifier and
+silently breaks the refspec. Write `${COMMIT}:refs/heads/...`, or run git pushes under `bash -c`. Every branch
+addendum repeats this.
 
 Caller after the result: `git fetch origin <worker-branch>` before reviewing or merging.
 

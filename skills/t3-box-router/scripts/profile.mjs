@@ -23,19 +23,29 @@
 
 export const PROBE_KIND = "t3-box-router-probe";
 export const PROBE_VERSION = 1;
-export const PROFILE_DEFAULTS = Object.freeze({ probeTtlDays: 7 });
+/**
+ * Profile defaults, written to the validated config only when the user sets them:
+ *   probeTtlDays            a profile older than this is reported stale (unprofiledBoxes)
+ *   minGpuFreeVramMb        a task needing gpu, gpu-nvidia or gpu-amd skips a box whose current free VRAM is lower
+ *                           (0 turns the check off)
+ *   gpuTelemetryTtlMinutes  how long a profile's free-VRAM reading counts as current
+ */
+export const PROFILE_DEFAULTS = Object.freeze({ probeTtlDays: 7, minGpuFreeVramMb: 2048, gpuTelemetryTtlMinutes: 60 });
 export const PROFILE_DEFAULT_KEYS = Object.freeze(Object.keys(PROFILE_DEFAULTS));
 /** Key under which box-router passes a discovery read through a fact patch. Never a valid machine label. */
 export const DISCOVERY_PATCH_KEY = "@links";
 export const TOOL_KEYS = Object.freeze(["xcode", "ios-sim", "android-sdk", "godot", "docker", "gh"]);
+/** Python, media and search tools (probe `extraTools`, presence only). Each true one becomes a tag of the same name. */
+export const EXTRA_TOOL_KEYS = Object.freeze(["pil", "numpy", "uv", "magick", "rg"]);
 export const ATTESTATION_PATTERN = /^(?:cred|secret):[a-z0-9][a-z0-9._-]{0,56}$/;
-export const LIMITS = Object.freeze({ cpuCores: 4096, ramGb: 65536, gpuCount: 64, attestations: 32, urls: 4, url: 200, label: 200 });
+export const LIMITS = Object.freeze({ cpuCores: 4096, ramGb: 65536, gpuCount: 64, vramMb: 1 << 20, attestations: 32, urls: 4, url: 200, label: 200 });
 
 const OS_VALUES = new Set(["macos", "linux", "windows"]);
 const ARCH_VALUES = new Set(["x64", "arm64", "arm"]);
 const GPU_VENDORS = new Set(["nvidia", "amd", "intel", "apple", "other"]);
 const COMPUTE_GPU_VENDORS = new Set(["nvidia", "amd"]);
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$/;
+const BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const URL_PROTOCOLS = new Set(["https:", "http:", "wss:", "ws:"]);
 const URL_FIELDS = ["url", "urls", "httpUrl", "httpBaseUrl", "baseUrl", "serverUrl", "remoteUrl", "wsUrl", "websocketUrl", "endpoint", "endpoints"];
@@ -51,8 +61,8 @@ const parseTime = (v) => (typeof v === "string" && v.length <= 64 ? Date.parse(v
 // ---------------------------------------------------------------------------------------------------------------
 // Probe reports and stored profiles
 
-const REPORT_FIELDS = new Set(["ok", "kind", "version", "probedAt", "os", "arch", "cpuCores", "ramGb", "gpu", "display", "tools", "attestations"]);
-const STORED_FIELDS = new Set(["environmentId", "profiledAt", "os", "arch", "cpuCores", "ramGb", "gpu", "display", "tools", "attestations"]);
+const REPORT_FIELDS = new Set(["ok", "kind", "version", "probedAt", "os", "arch", "cpuCores", "ramGb", "gpu", "display", "tools", "extraTools", "bootId", "attestations"]);
+const STORED_FIELDS = new Set(["environmentId", "profiledAt", "os", "arch", "cpuCores", "ramGb", "gpu", "display", "tools", "extraTools", "bootId", "attestations"]);
 
 /**
  * Check and reduce the hardware fields shared by a probe report and a stored profile. Pushes field paths (never
@@ -74,12 +84,17 @@ function readFacts(raw, problems) {
   const gpu = raw.gpu === undefined ? { count: 0, vendor: null } : raw.gpu;
   if (!isObj(gpu)) problems.push("gpu");
   else {
-    for (const k of Object.keys(gpu)) if (k !== "count" && k !== "vendor") ignored++;
+    for (const k of Object.keys(gpu)) if (k !== "count" && k !== "vendor" && k !== "freeVramMb") ignored++;
     const count = gpu.count === undefined ? 0 : gpu.count;
     const vendor = gpu.vendor === undefined ? null : gpu.vendor;
     if (!Number.isInteger(count) || count < 0 || count > LIMITS.gpuCount) problems.push("gpu.count");
     if (vendor !== null && !GPU_VENDORS.has(vendor)) problems.push("gpu.vendor");
     facts.gpu = { count: Number.isInteger(count) ? count : 0, vendor: count > 0 && GPU_VENDORS.has(vendor) ? vendor : null };
+    // Optional telemetry: kept only when the report has it, so a profile without it keeps its old shape.
+    if (gpu.freeVramMb !== undefined) {
+      if (!Number.isInteger(gpu.freeVramMb) || gpu.freeVramMb < 0 || gpu.freeVramMb > LIMITS.vramMb) problems.push("gpu.freeVramMb");
+      else if (facts.gpu.count > 0) facts.gpu.freeVramMb = gpu.freeVramMb;
+    }
   }
 
   const display = raw.display === undefined ? { native: false, virtual: false } : raw.display;
@@ -99,6 +114,22 @@ function readFacts(raw, problems) {
       if (tools[k] !== undefined && typeof tools[k] !== "boolean") problems.push(`tools.${k}`);
       facts.tools[k] = tools[k] === true;
     }
+  }
+
+  if (raw.extraTools !== undefined) {
+    if (!isObj(raw.extraTools)) problems.push("extraTools");
+    else {
+      facts.extraTools = {};
+      for (const k of Object.keys(raw.extraTools)) if (!EXTRA_TOOL_KEYS.includes(k)) ignored++;
+      for (const k of EXTRA_TOOL_KEYS) {
+        if (raw.extraTools[k] !== undefined && typeof raw.extraTools[k] !== "boolean") problems.push(`extraTools.${k}`);
+        facts.extraTools[k] = raw.extraTools[k] === true;
+      }
+    }
+  }
+  if (raw.bootId !== undefined) {
+    if (typeof raw.bootId !== "string" || !BOOT_ID_RE.test(raw.bootId)) problems.push("bootId");
+    else facts.bootId = raw.bootId;
   }
 
   const att = readAttestations(raw.attestations);
@@ -202,6 +233,7 @@ export function profileTags(profile) {
   if (profile.display?.native || profile.display?.virtual) tags.push("display");
   if (profile.display?.virtual) tags.push("virtual-display");
   for (const k of TOOL_KEYS) if (profile.tools?.[k] === true) tags.push(k);
+  for (const k of EXTRA_TOOL_KEYS) if (profile.extraTools?.[k] === true) tags.push(k);
   for (const [k, v] of Object.entries(profile.attestations || {})) if (v === true && ATTESTATION_PATTERN.test(k)) tags.push(k);
   return [...new Set(tags.filter((t) => typeof t === "string" && TAG_RE.test(t)))];
 }
@@ -222,6 +254,19 @@ export function deriveCapacity(profile, { remote }) {
 export function mergeTags(explicit = [], fromProfile = [], extra = [], deny = []) {
   const denied = new Set(deny);
   return [...new Set([...explicit, ...fromProfile, ...extra])].filter((t) => !denied.has(t));
+}
+
+/**
+ * The profile's free-VRAM reading in MiB when it is current: from a profile probed less than
+ * gpuTelemetryTtlMinutes ago (and not from the future), else null. Free VRAM changes minute to minute, so an older
+ * reading says nothing about now.
+ */
+export function freshGpuFreeVramMb(profile, now, config) {
+  if (!isObj(profile) || !Number.isInteger(profile.gpu?.freeVramMb)) return null;
+  const minutes = Number(config?.defaults?.gpuTelemetryTtlMinutes);
+  const ttl = (minutes > 0 ? minutes : PROFILE_DEFAULTS.gpuTelemetryTtlMinutes) * 60_000;
+  const at = parseTime(profile.profiledAt);
+  return Number.isFinite(at) && at <= now + CLOCK_SKEW_MS && at + ttl > now ? profile.gpu.freeVramMb : null;
 }
 
 export function profileTtlMs(config) {

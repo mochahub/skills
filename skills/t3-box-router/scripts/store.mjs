@@ -5,7 +5,11 @@
  *   config.json   written by the user or `init`; the CLI only reads it.
  *   state.json    written only by `transaction`, atomically, under state.lock.
  *   state.lock    lock directory containing a unique marker for the writer.
+ *   history.jsonl one JSON line per slot `done` released (appendHistory), best-effort, never read back here.
  * The directory is mode 0700 and the files 0600.
+ *
+ * Swarm's health store ($T3_SWARM_HOME/health.json, default ~/.t3/swarm/health.json) is read, never written, here:
+ * readSwarmEnvCooldowns returns its active env:<label> and env:<environmentId> cooldowns.
  *
  * Error convention, shared by every export below:
  *   - Expected failures (missing or invalid config, lock timeout, write failure, corrupt state) are reported as a
@@ -25,7 +29,8 @@
  *
  * Helpers: resolveHome, homePaths, validateConfig, inspectConfig, defaultConfig, emptyState, normalizeState,
  * pruneState, acquireLock, releaseLock, atomicWrite, serialize, localPlatformTags, isoTime, parseTime, StoreError,
- * validation patterns. Profile fields (profile, extraTags, denyTags, defaults.probeTtlDays) and the
+ * validation patterns. Profile fields (profile, extraTags, denyTags, defaults.probeTtlDays, minGpuFreeVramMb,
+ * gpuTelemetryTtlMinutes) and the
  * discovered-links cache (state.discovered) are defined in profile.mjs.
  *
  * Config maps (machines, repos) are plain objects and labels such as `constructor` are valid: look up any
@@ -37,6 +42,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { EXPLICIT_FIELDS } from "./engine.mjs";
 import { PROFILE_DEFAULTS, PROFILE_DEFAULT_KEYS, readStoredProfile, profileTags, deriveCapacity, mergeTags, pruneDiscovered } from "./profile.mjs";
 
 export const CONFIG_VERSION = 1;
@@ -100,7 +106,55 @@ export function homePaths(home) {
     config: path.join(home, "config.json"),
     state: path.join(home, "state.json"),
     lock: path.join(home, "state.lock"),
+    history: path.join(home, "history.jsonl"),
   };
+}
+
+/** t3-swarm's home, as swarm.mjs resolves it. */
+export function resolveSwarmHome(env = process.env) {
+  return env.T3_SWARM_HOME ? path.resolve(env.T3_SWARM_HOME) : path.join(os.homedir(), ".t3", "swarm");
+}
+
+export function swarmHealthPath(swarmHome) {
+  return path.join(swarmHome, "health.json");
+}
+
+/**
+ * Active machine cooldowns from swarm's health.json, read-only and lock-free: `{ "env:<key>": untilIso }` for
+ * every `env:` key whose `until` is after `now`. A missing, unreadable or corrupt file reads as `{}` (swarm owns
+ * that file and reports its own corruption).
+ */
+export function readSwarmEnvCooldowns(swarmHome, now = Date.now()) {
+  let health;
+  try {
+    health = JSON.parse(fs.readFileSync(swarmHealthPath(swarmHome), "utf8"));
+  } catch {
+    return {};
+  }
+  const out = {};
+  const cooldowns = isObj(health) && isObj(health.cooldowns) ? health.cooldowns : {};
+  for (const [key, entry] of Object.entries(cooldowns)) {
+    if (!key.startsWith("env:") || key.length > 260 || !isObj(entry)) continue;
+    const until = parseTime(entry.until);
+    if (until > now) out[key] = isoTime(until);
+  }
+  return out;
+}
+
+/**
+ * Append one record to history.jsonl (mode 600), best-effort: returns true when written, false otherwise. The
+ * record is the caller's (engine.doneHistoryRecord): IDs, labels and times only, never secrets.
+ */
+export function appendHistory(home, record) {
+  const file = homePaths(home).history;
+  try {
+    ensureHome(home);
+    fs.appendFileSync(file, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function isoTime(ms) {
@@ -138,6 +192,9 @@ export function emptyState() {
 // Config validation
 
 const PHASE2_MACHINE_FIELDS = ["checks"];
+/** Optional Phase 2 fields whose presence in the raw config is recorded under engine.EXPLICIT_FIELDS. */
+const TRACKED_LOCAL_FIELDS = ["weight"];
+const TRACKED_MACHINE_FIELDS = ["weight", "ssh", "renew", "checks"];
 const PHASE2_REPO_FIELDS = ["priority", "maxConcurrent", "allowWorktreeScripts"];
 const KNOWN_TOP = new Set(["version", "scriptPath", "allowProjectOverride", "defaults", "local", "machines", "repos"]);
 const KNOWN_LOCAL = new Set(["tags", "deviceHostId", "priority", "weight", "maxConcurrent", "exclusive", "profile", "extraTags", "denyTags"]);
@@ -253,6 +310,8 @@ export function validateConfig(raw) {
 
   if (raw.version !== CONFIG_VERSION) errors.push(`config.version must be ${CONFIG_VERSION}.`);
   const config = { version: CONFIG_VERSION };
+  // Defaults below fill weight and renew; record what the user wrote so doctor warns only about that.
+  const explicit = { local: [], machines: {} };
 
   if (raw.scriptPath !== undefined) {
     if (typeof raw.scriptPath !== "string" || !SCRIPT_PATH_PATTERN.test(raw.scriptPath)) errors.push("config.scriptPath must be a plain path.");
@@ -288,10 +347,11 @@ export function validateConfig(raw) {
         fallback: BRINGUP_LIMITS.defaultRetryMinutes, positive: true,
       });
     }
-    // Like the bring-up keys, written to the validated config only when the user sets it (init output unchanged).
-    if (d.probeTtlDays !== undefined) {
-      config.defaults.probeTtlDays = checkNumber(d.probeTtlDays, "config.defaults.probeTtlDays", errors, {
-        fallback: PROFILE_DEFAULTS.probeTtlDays, positive: true,
+    // Like the bring-up keys, written to the validated config only when the user sets them (init output unchanged).
+    for (const key of PROFILE_DEFAULT_KEYS) {
+      if (d[key] === undefined) continue;
+      config.defaults[key] = checkNumber(d[key], `config.defaults.${key}`, errors, {
+        fallback: PROFILE_DEFAULTS[key], positive: key !== "minGpuFreeVramMb", min: key === "minGpuFreeVramMb" ? 0 : undefined,
       });
     }
   }
@@ -302,6 +362,7 @@ export function validateConfig(raw) {
   {
     const l = isObj(local) ? local : {};
     warnUnknown(l, KNOWN_LOCAL, "config.local", warnings);
+    explicit.local = TRACKED_LOCAL_FIELDS.filter((f) => l[f] !== undefined);
     const declared = checkTags(l.tags, "config.local.tags", errors);
     const tags = [...declared];
     for (const t of localPlatformTags()) if (!tags.includes(t)) tags.push(t);
@@ -347,6 +408,8 @@ export function validateConfig(raw) {
       continue;
     }
     warnUnknown(m, KNOWN_MACHINE, where, warnings);
+    const written = TRACKED_MACHINE_FIELDS.filter((f) => m[f] !== undefined);
+    if (written.length) explicit.machines[label] = written;
     const entry = {};
     const kind = m.kind === undefined ? MACHINE_DEFAULTS.kind : m.kind;
     if (!MACHINE_KINDS.includes(kind)) errors.push(`${where}.kind must be one of ${MACHINE_KINDS.map((k) => `"${k}"`).join(", ")}.`);
@@ -482,6 +545,7 @@ export function validateConfig(raw) {
     config.repos[key] = entry;
   }
 
+  Object.defineProperty(config, EXPLICIT_FIELDS, { value: explicit, enumerable: false });
   return { ok: errors.length === 0, config: errors.length === 0 ? config : null, errors, warnings };
 }
 

@@ -1,11 +1,16 @@
 // t3-box-router Phase 1 decision engine.
 //
-// Pure functions only: no file system, network, shell, clock or randomness. The CLI loads config (with defaults
-// merged), loads and prunes state under its lock, then calls `decide` and writes the returned state.
+// Pure functions only (the one import, profile.mjs, is pure too): no file system, network, shell, clock or
+// randomness. The CLI loads config (with defaults merged), loads and prunes state under its lock, then calls
+// `decide` and writes the returned state.
 //
 // See docs/t3-box-router/SPEC.md sections 3–8 for the contracts implemented here.
 
+import { PROFILE_DEFAULTS, freshGpuFreeVramMb } from './profile.mjs';
+
 export const RESERVED_LABELS = new Set(['local', 'box']);
+/** Requested tags that make a task a GPU task, for the free-VRAM check (defaults.minGpuFreeVramMb). */
+export const GPU_TAGS = Object.freeze(['gpu', 'gpu-nvidia', 'gpu-amd']);
 /** Remote machine kinds. Ephemeral boxes always rank below every eligible local, always-on or on-demand machine. */
 export const MACHINE_KINDS = Object.freeze(['always-on', 'on-demand', 'ephemeral']);
 export const OBSERVATION_TOOLS = Object.freeze(['t3_environment_links', 'orchestrator_capabilities', 't3_project_list']);
@@ -36,6 +41,15 @@ const SAFE_REF = /^[A-Za-z0-9._/-]+$/;
 const OUTCOMES = new Set(['ok', 'failed', 'unreachable']);
 const PHASE2_MACHINE_FIELDS = ['weight', 'ssh', 'renew', 'checks'];
 const PHASE2_REPO_FIELDS = ['priority', 'maxConcurrent', 'allowWorktreeScripts'];
+
+/**
+ * Non-enumerable config metadata that store.mjs attaches to a validated config: which optional Phase 2 fields
+ * (PHASE2_MACHINE_FIELDS, local.weight) the user actually wrote in config.json, as
+ * `{ local: [field], machines: { <label>: [field] } }`. The validated config fills defaults (weight 1, renew
+ * "manual"), so `doctor` reads presence from here instead of the filled values. A config without it (built by hand,
+ * as in tests) is read as written.
+ */
+export const EXPLICIT_FIELDS = Symbol.for('t3-box-router.explicitFields');
 
 // ---------------------------------------------------------------------------------------------------------------
 // Small helpers
@@ -114,6 +128,7 @@ function inventory(config) {
       priority: Number.isFinite(local.priority) ? local.priority : 0,
       maxConcurrent: isPositiveInt(local.maxConcurrent) ? local.maxConcurrent : 1,
       exclusive: arr(local.exclusive),
+      profile: local.profile ?? null,
     },
   ];
   for (const [label, m] of Object.entries(config?.machines ?? {})) {
@@ -128,6 +143,7 @@ function inventory(config) {
       maxConcurrent: isPositiveInt(m?.maxConcurrent) ? m.maxConcurrent : 1,
       exclusive: arr(m?.exclusive),
       worktreeRoot: m?.worktreeRoot ?? '~/work',
+      profile: m?.profile ?? null,
     });
   }
   return machines;
@@ -175,9 +191,55 @@ function healthRecord(state, label) {
   return { failures: h.failures ?? 0, cooldownUntil: h.cooldownUntil ?? null, lastFailureAt: h.lastFailureAt ?? null };
 }
 
+/**
+ * Machine cooldowns from another store (swarm's health.json), attached to the normalized input state by `decide`
+ * as `{ <label>: { until, key } }`. A symbol key: never serialized, never copied into the next state.
+ */
+const EXTERNAL_COOLING = Symbol('externalCooling');
+
+/**
+ * The latest active swarm cooldown for a machine, from `{ "env:<label>"|"env:<environmentId>": untilIso }`
+ * (store.readSwarmEnvCooldowns): `{ until (ms), key }`, or null. Shared with the bring-up candidate check.
+ */
+export function externalCooldownFor(cooldowns, label, environmentId, now) {
+  if (!cooldowns || typeof cooldowns !== 'object') return null;
+  let best = null;
+  for (const key of uniq([`env:${label}`, environmentId ? `env:${environmentId}` : null].filter(Boolean))) {
+    if (!Object.prototype.hasOwnProperty.call(cooldowns, key)) continue;
+    const v = cooldowns[key];
+    const until = toMs(v && typeof v === 'object' ? v.until : v);
+    if (until != null && until > now && !(best?.until >= until)) best = { until, key };
+  }
+  return best;
+}
+
+function attachExternalCooldowns(s, config, cooldowns, now) {
+  if (!cooldowns || typeof cooldowns !== 'object') return s;
+  const byLabel = {};
+  for (const [label, m] of Object.entries(config?.machines ?? {})) {
+    const c = externalCooldownFor(cooldowns, label, m?.environmentId, now);
+    if (c) byLabel[label] = c;
+  }
+  Object.defineProperty(s, EXTERNAL_COOLING, { value: byLabel, enumerable: false });
+  return s;
+}
+
+/** The later of this router's cooldown and a swarm cooldown for the machine: `{ until, key? }` or null. */
+function coolingOf(state, label, now) {
+  const own = toMs(healthRecord(state, label).cooldownUntil);
+  const ext = state?.[EXTERNAL_COOLING]?.[label];
+  const mine = own != null && own > now ? { until: own } : null;
+  if (ext && ext.until > now && !(mine && mine.until >= ext.until)) return ext;
+  return mine;
+}
+
 function coolingUntil(state, label, now) {
-  const until = toMs(healthRecord(state, label).cooldownUntil);
-  return until != null && until > now ? until : null;
+  return coolingOf(state, label, now)?.until ?? null;
+}
+
+function coolingReason(state, label, now) {
+  const c = coolingOf(state, label, now);
+  return c ? `Cooling down until ${iso(c.until)}${c.key ? ` (swarm cooldown ${c.key})` : ''}.` : null;
 }
 
 /**
@@ -241,8 +303,8 @@ function deriveHealth(config, state, machine, repo, now) {
   if (lv?.state === 'ready') notes.push(lv.reason);
   const bu = activeBringUp(state, machine.label, now, machine.environmentId);
   if (bu) return { state: 'cooling', notes: [bringUpReason(bu)] };
-  const cd = coolingUntil(state, machine.label, now);
-  if (cd != null) return { state: 'cooling', notes: [`Cooling down until ${iso(cd)}.`] };
+  const cd = coolingReason(state, machine.label, now);
+  if (cd != null) return { state: 'cooling', notes: [cd] };
   if (lv?.state === 'cooling') return { state: 'cooling', notes: [lv.reason] };
   const missing = missingFacts(config, state, machine, repo, now);
   if (missing.length) return { state: 'unknown', notes: [`No fresh observation of ${missing.join(', ')}.`] };
@@ -331,13 +393,15 @@ function evaluate(ctx, machine) {
   if (missingTags.length) {
     return reject(`Missing required tag${missingTags.length > 1 ? 's' : ''} ${missingTags.join(', ')}.`);
   }
+  const vram = vramShortfall(config, machine, ctx.needs, now);
+  if (vram) return reject(vram);
 
   let providers;
   let projectId;
   const missing = [];
   if (machine.remote) {
-    const cd = coolingUntil(state, machine.label, now);
-    if (cd != null) return reject(`Cooling down until ${iso(cd)}.`);
+    const cd = coolingReason(state, machine.label, now);
+    if (cd != null) return reject(cd);
     const bu = activeBringUp(state, machine.label, now, machine.environmentId);
     if (bu) return reject(bringUpReason(bu));
 
@@ -381,6 +445,20 @@ function evaluate(ctx, machine) {
     return { status: 'pending', missing, calls: observationCalls(machine, missing), health, reason: `Needs a fresh observation of ${missing.join(', ')}.` };
   }
   return { status: 'eligible', providers, projectId, health };
+}
+
+/**
+ * A GPU task (needs gpu, gpu-nvidia or gpu-amd) skips a machine whose profile reports current free VRAM below
+ * defaults.minGpuFreeVramMb (default 2048, 0 turns it off). No reading, or one older than gpuTelemetryTtlMinutes,
+ * never blocks. Returns the reason, or null.
+ */
+function vramShortfall(config, machine, needs, now) {
+  if (!needs.some((t) => GPU_TAGS.includes(t))) return null;
+  const raw = config?.defaults?.minGpuFreeVramMb;
+  const min = Number.isFinite(raw) && raw >= 0 ? raw : PROFILE_DEFAULTS.minGpuFreeVramMb;
+  if (!(min > 0)) return null;
+  const free = freshGpuFreeVramMb(machine.profile, now, config);
+  return free != null && free < min ? `Insufficient free GPU VRAM (${free} MB < ${min} MB).` : null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -517,20 +595,84 @@ function whyFor(pick, initialEval, machines, needs) {
   return note ? `${why} ${note}` : why;
 }
 
-function briefFor(machine, options, repoRules, multi) {
-  if (!machine.remote) return "Run on the caller's machine. Use the caller's local checkout instructions.";
-  const worker = !multi && options.branch ? options.branch : '<worker-branch>';
-  const base = options.base ?? '<branch>';
-  const root = String(machine.worktreeRoot ?? '~/work').replace(/\/+$/, '');
-  if (repoRules.worktreeCommand) {
-    return `Run on ${machine.label}. In its project checkout, run git fetch origin, then create your worktree for branch ${worker} from origin/${base} with the repo's trusted worktree command ${repoRules.worktreeCommand}. Work there, then push your branch to origin.`;
+/**
+ * The rules of `git check-ref-format --branch`, restricted further to the characters the router allows inside a
+ * worker's shell line. Returns a problem phrase ("is empty", ...) or null. cli.mjs re-exports it for flags.
+ */
+export function branchNameProblem(name) {
+  const s = String(name ?? '');
+  if (!s) return 'is empty';
+  if (s.length > 200) return 'is longer than 200 characters';
+  if (!SAFE_REF.test(s)) return 'may contain only A-Z a-z 0-9 . _ / -';
+  if (s.startsWith('-')) return 'may not start with -';
+  if (s.startsWith('/') || s.endsWith('/') || s.includes('//')) return 'has an empty path component';
+  if (s.includes('..')) return 'may not contain ".."';
+  if (s.endsWith('.')) return 'may not end with .';
+  if (s === '@' || s === 'HEAD') return 'is reserved';
+  for (const part of s.split('/')) {
+    if (part.startsWith('.')) return 'has a component starting with .';
+    if (part.endsWith('.lock')) return 'has a component ending in .lock';
   }
-  return `Run on ${machine.label}. In its project checkout, run git fetch origin && git worktree add ${root}/${worker} -b ${worker} origin/${base}. Work there, then push your branch to origin.`;
+  return null;
+}
+
+/** zsh reads `$COMMIT:r...` as the :r (remove extension) modifier, which silently breaks a refspec. */
+export const SHELL_NOTE =
+  "Shell note: the box's login shell may be zsh, where $COMMIT:refs/heads/... applies zsh's :r modifier; write ${COMMIT}:refs/heads/... or run git pushes under bash -c.";
+
+/** Run base branch: swarm's integration branch for the run. */
+export const runBaseBranch = (run) => `swarm/${run}`;
+/**
+ * A worker branch derived from the run and the slot ID, unique per placement and stable for that slot. It is a
+ * sibling of swarm/<runId> (as swarm's swarm/<runId>--<stream> branches are), never nested under it: git refuses a
+ * ref below an existing branch name.
+ */
+export const runWorkerBranch = (run, slotId) => `swarm/${run}--w-${String(slotId).slice(0, 12)}`;
+
+/**
+ * Base and worker branch names for one remote placement. `worker` is null for a read-only placement. Placeholders
+ * (<branch>, <worker-branch>) remain only when neither --run nor --base/--branch names them.
+ */
+function briefRefs(options, multi, slotId) {
+  const run = options.run ?? null;
+  const base = options.base ?? (run != null ? runBaseBranch(run) : '<branch>');
+  if (options.readOnly === true) return { base, worker: null };
+  let worker = '<worker-branch>';
+  if (!multi && options.branch) worker = options.branch;
+  else if (run != null) worker = runWorkerBranch(run, slotId);
+  return { base, worker };
+}
+
+/** Refuse a run ID that cannot form the derived branch names, before anything is booked. */
+function runRefProblem(options) {
+  if (options.run == null) return null;
+  const names = [...(options.base == null ? [runBaseBranch(options.run)] : []), runWorkerBranch(options.run, 'x')];
+  for (const name of names) {
+    const problem = branchNameProblem(name);
+    if (problem) return `--run ${options.run} cannot form the branch name ${name}: it ${problem}. Pass --base and --branch.`;
+  }
+  return null;
+}
+
+function briefFor(machine, options, repoRules, multi, slotId) {
+  if (!machine.remote) return "Run on the caller's machine. Use the caller's local checkout instructions.";
+  const { base, worker } = briefRefs(options, multi, slotId);
+  const root = String(machine.worktreeRoot ?? '~/work').replace(/\/+$/, '');
+  if (worker == null) {
+    const dir = options.run != null ? `${options.run}--ro-${String(slotId).slice(0, 12)}` : `ro-${String(slotId).slice(0, 12)}`;
+    return `Run on ${machine.label}. Read-only task: in its project checkout, run git fetch origin && git worktree add --detach ${root}/${dir} origin/${base}. Do not create or push a branch. Return your findings in your final message.`;
+  }
+  if (repoRules.worktreeCommand) {
+    return `Run on ${machine.label}. In its project checkout, run git fetch origin, then create your worktree for branch ${worker} from origin/${base} with the repo's trusted worktree command ${repoRules.worktreeCommand}. Work there, then push your branch to origin. ${SHELL_NOTE}`;
+  }
+  return `Run on ${machine.label}. In its project checkout, run git fetch origin && git worktree add ${root}/${worker} -b ${worker} origin/${base}. Work there, then push your branch to origin. ${SHELL_NOTE}`;
 }
 
 function decidePlace(config, state, options, repo, now, newId) {
   const req = resolveRequest('place', config, options, repo);
   if (req.error) return { state, result: fail(req.error) };
+  const refProblem = runRefProblem(options);
+  if (refProblem) return { state, result: fail(refProblem) };
   const run = options.run ?? null;
   const baseCtx = {
     config, state, repo, now,
@@ -589,7 +731,7 @@ function decidePlace(config, state, options, repo, now, newId) {
     return {
       target: machine.remote ? { environmentId: machine.environmentId, projectId: evaluation.projectId } : {},
       placement,
-      briefAddendum: briefFor(machine, options, req.repoRules, multi),
+      briefAddendum: briefFor(machine, options, req.repoRules, multi, id),
     };
   });
 
@@ -668,6 +810,24 @@ function decideDone(config, state, options, now) {
     }
   }
   return { state: next, result };
+}
+
+/**
+ * The history.jsonl record for a slot `done` released (store.appendHistory writes it): IDs, labels and times only.
+ * `slot` is the slot as it stood before `done`.
+ */
+export function doneHistoryRecord(slotId, slot, outcome, now) {
+  const placedAt = toMs(slot?.placedAt);
+  return {
+    slot: slotId,
+    label: slot?.label ?? null,
+    environmentId: slot?.environmentId ?? null,
+    run: slot?.run ?? null,
+    outcome,
+    placedAt: placedAt != null ? iso(placedAt) : null,
+    doneAt: iso(now),
+    durationMs: placedAt != null ? Math.max(0, now - placedAt) : null,
+  };
 }
 
 function decideReport(config, state, options, now) {
@@ -916,21 +1076,28 @@ export function validateConfig(config) {
   if (config.version !== undefined && config.version !== 1) errors.push(`Unsupported config version ${config.version}.`);
   const d = defaultsOf(config);
   for (const [k, v] of Object.entries(d)) {
-    const allowsZero = k === 'minLinkHours';
+    const allowsZero = k === 'minLinkHours' || k === 'minGpuFreeVramMb';
     if (!Number.isFinite(v) || (allowsZero ? v < 0 : v <= 0)) {
       errors.push(`defaults.${k} must be a ${allowsZero ? 'nonnegative' : 'positive'} number.`);
     }
   }
   if (config.allowProjectOverride) warnings.push('allowProjectOverride is a Phase 2 feature and is inactive.');
 
+  const explicit = config[EXPLICIT_FIELDS];
+  // Whether the user wrote field f for this entry (see EXPLICIT_FIELDS); without metadata, the config as given.
+  const written = (label, m, f) => {
+    if (!explicit) return m[f] !== undefined;
+    const fields = label === 'local' ? explicit.local : explicit.machines?.[label];
+    return arr(fields).includes(f);
+  };
   const checkEntry = (label, m, where) => {
     if (m.tags !== undefined && !Array.isArray(m.tags)) errors.push(`${where}.tags must be an array.`);
     if (m.priority !== undefined && !Number.isFinite(m.priority)) errors.push(`${where}.priority must be a number.`);
     if (!isPositiveInt(m.maxConcurrent)) errors.push(`${where}.maxConcurrent must be a positive integer.`);
     if (m.exclusive !== undefined && !Array.isArray(m.exclusive)) errors.push(`${where}.exclusive must be an array.`);
     for (const t of arr(m.exclusive)) if (!arr(m.tags).includes(t)) warnings.push(`${where}.exclusive tag ${t} is not in its tags.`);
-    if (label !== 'local') for (const f of PHASE2_MACHINE_FIELDS) if (m[f] !== undefined) warnings.push(`${where}.${f} is a Phase 2 field and is inactive.`);
-    if (label === 'local' && m.weight !== undefined) warnings.push(`${where}.weight is a Phase 2 field and is inactive.`);
+    if (label !== 'local') for (const f of PHASE2_MACHINE_FIELDS) if (written(label, m, f)) warnings.push(`${where}.${f} is a Phase 2 field and is inactive.`);
+    if (label === 'local' && written(label, m, 'weight')) warnings.push(`${where}.weight is a Phase 2 field and is inactive.`);
   };
   checkEntry('local', config.local ?? {}, 'local');
 
@@ -1004,13 +1171,16 @@ function decideDoctor(config, state, repo, now) {
  * @param {string|null} input.repo Canonical repo key (lowercased) or null.
  * @param {number} input.now Epoch milliseconds.
  * @param {() => string} input.newId Slot ID generator; called once per booked slot and nowhere else.
+ * @param {object|null} [input.externalCooldowns] Active swarm cooldowns `{ "env:<label>"|"env:<environmentId>":
+ *   untilIso }` (store.readSwarmEnvCooldowns). They cool a machine exactly like the router's own cooldown, for
+ *   this decision only: they are never written into the returned state.
  * @returns {{state: object, result: object|Array}} The next state (a fresh object; inputs are never mutated) and the
  *   command result. Every result is a `{ ok, ... }` object, except a successful `register-payload`, whose result is
  *   the bare swarm registration array: derive its exit code from `Array.isArray(result) || result.ok`.
  */
-export function decide(command, { config, state, options = {}, repo = null, now, newId } = {}) {
+export function decide(command, { config, state, options = {}, repo = null, now, newId, externalCooldowns = null } = {}) {
   if (!Number.isFinite(now)) throw new TypeError('decide: now must be epoch milliseconds.');
-  const s = normalizeState(state);
+  const s = attachExternalCooldowns(normalizeState(state), config, externalCooldowns, now);
   const opts = options ?? {};
   switch (command) {
     case 'place':

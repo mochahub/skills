@@ -91,7 +91,8 @@ describe('place: single placement', () => {
     assert.deepEqual(result.placement.skipped, [{ label: 'local', reason: 'Missing required tag linux.' }]);
     assert.equal(
       result.briefAddendum,
-      'Run on home-box. In its project checkout, run git fetch origin && git worktree add ~/work/feat-x -b feat-x origin/main. Work there, then push your branch to origin.',
+      'Run on home-box. In its project checkout, run git fetch origin && git worktree add ~/work/feat-x -b feat-x origin/main. Work there, then push your branch to origin. '
+        + "Shell note: the box's login shell may be zsh, where $COMMIT:refs/heads/... applies zsh's :r modifier; write ${COMMIT}:refs/heads/... or run git pushes under bash -c.",
     );
     assert.deepEqual(state.slots.s1, {
       label: 'home-box', environmentId: 'env-home', run: null, repo: REPO, exclusive: [], placedAt: iso(NOW), expiresAt: iso(NOW + 180 * MIN),
@@ -161,6 +162,49 @@ describe('place: batches, priority, load', () => {
   test('batch with more than one placement keeps the worker-branch placeholder', () => {
     const { result } = run('place', { options: { count: 2, branch: 'feat', base: 'main' } });
     for (const p of result.placements) assert.match(p.briefAddendum, /<worker-branch> -b <worker-branch> origin\/main/);
+  });
+
+  test('--run without --base defaults base to swarm/<runId> and gives every placement its own worker branch', () => {
+    const state = mkState({ 'home-box': freshObs('env-home') }, { leases: { r1: { machines: ['home-box'], expiresAt: iso(NOW + HOUR) } } });
+    const ids = { n: 0 };
+    const single = run('place', { state, options: { run: 'r1' }, ids });
+    assert.equal(single.result.ok, true);
+    assert.match(single.result.briefAddendum, /git worktree add ~\/work\/swarm\/r1--w-s1 -b swarm\/r1--w-s1 origin\/swarm\/r1\./);
+    const batch = run('place', { state: single.state, options: { run: 'r1', count: 3 }, ids });
+    const briefs = batch.result.placements.map((p) => p.briefAddendum);
+    for (const b of [single.result.briefAddendum, ...briefs]) {
+      assert.doesNotMatch(b, /<worker-branch>|<branch>/);
+      assert.match(b, /Shell note: .*zsh.*\$\{COMMIT\}:refs\/heads\/.*bash -c/);
+    }
+    const branches = briefs.map((b) => /-b (\S+) /.exec(b)[1]);
+    assert.deepEqual(branches, ['swarm/r1--w-s2', 'swarm/r1--w-s3', 'swarm/r1--w-s4']);
+    assert.equal(new Set([...branches, 'swarm/r1--w-s1']).size, 4, 'two placements never share a branch');
+  });
+
+  test('--run keeps an explicit --base, and --branch for a single placement', () => {
+    const state = mkState({ 'home-box': freshObs('env-home') }, { leases: { r1: { machines: ['home-box'], expiresAt: iso(NOW + HOUR) } } });
+    const { result } = run('place', { state, options: { run: 'r1', base: 'swarm/r1--ios', branch: 'feat-y' } });
+    assert.match(result.briefAddendum, /git worktree add ~\/work\/feat-y -b feat-y origin\/swarm\/r1--ios\./);
+    const multi = run('place', { state, options: { run: 'r1', count: 2, base: 'main', branch: 'feat-y' } });
+    for (const p of multi.result.placements) assert.match(p.briefAddendum, /-b swarm\/r1--w-s\d origin\/main\./);
+  });
+
+  test('--read-only hands a detached worktree, no branch, findings in the final message', () => {
+    const state = mkState({ 'home-box': freshObs('env-home') }, { leases: { r1: { machines: ['home-box'], expiresAt: iso(NOW + HOUR) } } });
+    const { result } = run('place', { state, options: { run: 'r1', readOnly: true } });
+    assert.equal(
+      result.briefAddendum,
+      'Run on home-box. Read-only task: in its project checkout, run git fetch origin && git worktree add --detach ~/work/r1--ro-s1 origin/swarm/r1. Do not create or push a branch. Return your findings in your final message.',
+    );
+    const plain = run('place', { options: { readOnly: true, base: 'main' } });
+    assert.match(plain.result.briefAddendum, /git worktree add --detach ~\/work\/ro-s1 origin\/main\. Do not create or push a branch\./);
+    assert.doesNotMatch(plain.result.briefAddendum, / -b /);
+  });
+
+  test('a run ID that cannot form a branch name is refused before booking', () => {
+    const { result } = run('place', { options: { run: 'a..b' } });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /cannot form the branch name swarm\/a\.\.b/);
   });
 
   test('capacity is the weight: caps 6 and 2 in one tier fill three to one', () => {
@@ -820,5 +864,43 @@ describe('bring-up hook state', () => {
     cfg.machines['home-box'].bringUp = ['/opt/start'];
     const r = run('doctor', { config: cfg }).result;
     assert.equal(r.warnings.some((w) => /bringUp/.test(w)), false, JSON.stringify(r.warnings));
+  });
+});
+
+describe('place: free GPU VRAM (P1-5)', () => {
+  const gpuProfile = (freeVramMb, at = NOW - 5 * MIN) => ({
+    environmentId: 'env-home', profiledAt: iso(at), os: 'linux', arch: 'x64', cpuCores: 16, ramGb: 32,
+    gpu: { count: 1, vendor: 'nvidia', ...(freeVramMb === undefined ? {} : { freeVramMb }) },
+    display: { native: false, virtual: false }, tools: {},
+  });
+  const withProfile = (profile, defaults) => mkConfig({
+    defaults,
+    machines: { 'home-box': { kind: 'always-on', environmentId: 'env-home', tags: ['linux', 'gpu', 'gpu-nvidia'], priority: 10, maxConcurrent: 2, exclusive: [], worktreeRoot: '~/work', profile } },
+  });
+
+  test('a GPU task skips a box whose current free VRAM is below the minimum', () => {
+    for (const needs of [['gpu'], ['gpu-nvidia'], ['linux', 'gpu']]) {
+      const { result } = run('place', { config: withProfile(gpuProfile(1200)), options: { needs } });
+      assert.equal(result.ok, false, needs.join(','));
+      assert.deepEqual(result.skipped.find((s) => s.label === 'home-box'), { label: 'home-box', reason: 'Insufficient free GPU VRAM (1200 MB < 2048 MB).' });
+    }
+  });
+
+  test('no reading, an old reading, a non-GPU task or a threshold of 0 never blocks', () => {
+    const ok = (config, needs = ['gpu']) => run('place', { config, options: { needs } }).result.placement?.label;
+    assert.equal(ok(withProfile(gpuProfile(undefined))), 'home-box');
+    assert.equal(ok(withProfile(null)), 'home-box');
+    assert.equal(ok(withProfile(gpuProfile(1200, NOW - 2 * HOUR))), 'home-box', 'older than gpuTelemetryTtlMinutes');
+    assert.equal(ok(withProfile(gpuProfile(1200)), ['linux']), 'home-box');
+    assert.equal(ok(withProfile(gpuProfile(1200), { minGpuFreeVramMb: 0 })), 'home-box');
+    assert.equal(ok(withProfile(gpuProfile(1200), { minGpuFreeVramMb: 1024 })), 'home-box');
+    assert.equal(ok(withProfile(gpuProfile(1200, NOW - 2 * HOUR), { gpuTelemetryTtlMinutes: 180 })), undefined, 'a longer window keeps it current');
+    assert.equal(ok(withProfile(gpuProfile(4096))), 'home-box');
+  });
+
+  test('acquire applies the same VRAM check', () => {
+    const { result } = run('acquire', { config: withProfile(gpuProfile(100)), options: { run: 'r1', needs: ['gpu'] } });
+    assert.equal(result.ok, false);
+    assert.match(result.errors.join('\n'), /Insufficient free GPU VRAM \(100 MB < 2048 MB\)/);
   });
 });

@@ -496,3 +496,40 @@ test("readState gives a pruned snapshot without locking, moving or writing anyth
   assert.equal(fs.readFileSync(paths.state, "utf8"), "{ corrupt");
   fs.rmSync(paths.lock);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// P2-4: doctor warns about Phase 2 fields only when config.json actually has them
+
+import { decide as engineDecide, validateConfig as engineValidate, EXPLICIT_FIELDS } from "../../skills/t3-box-router/scripts/engine.mjs";
+
+test("a clean config without weight or renew gives doctor zero warnings", () => {
+  const config = validConfig();
+  // Defaults are still filled in the normalized shape.
+  assert.equal(config.local.weight, 1);
+  assert.equal(config.machines["home-box"].weight, 1);
+  assert.equal(config.machines["home-box"].renew, "manual");
+  // The presence record is metadata only: not enumerable and never serialized.
+  assert.deepEqual(config[EXPLICIT_FIELDS], { local: [], machines: {} });
+  assert.equal(Object.keys(config).includes(String(EXPLICIT_FIELDS)), false);
+  assert.equal(JSON.stringify(config).includes("explicitFields"), false);
+  assert.deepEqual(engineValidate(config).warnings, []);
+  const { result } = engineDecide("doctor", { config, state: emptyState(), repo: "github.com/owner/repo", now: NOW });
+  assert.deepEqual(result.warnings, []);
+});
+
+test("doctor still warns about weight, renew, ssh and checks the user wrote", () => {
+  const raw = baseConfig();
+  raw.local.weight = 2;
+  raw.machines["home-box"].weight = 3;
+  raw.machines["home-box"].renew = "manual";
+  raw.machines["other-box"].ssh = "me@other";
+  const config = validConfig(raw);
+  assert.deepEqual(config[EXPLICIT_FIELDS], { local: ["weight"], machines: { "home-box": ["weight", "renew"], "other-box": ["ssh"] } });
+  const warnings = engineValidate(config).warnings;
+  assert.deepEqual(warnings.sort(), [
+    "local.weight is a Phase 2 field and is inactive.",
+    "machines.home-box.renew is a Phase 2 field and is inactive.",
+    "machines.home-box.weight is a Phase 2 field and is inactive.",
+    "machines.other-box.ssh is a Phase 2 field and is inactive.",
+  ]);
+});

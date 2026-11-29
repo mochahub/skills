@@ -5,7 +5,7 @@
  * box-router.mjs owns processes, files and the state lock.
  */
 
-import { linkVerdict, freshLink, activeBringUp, MACHINE_KINDS } from "./engine.mjs";
+import { linkVerdict, freshLink, activeBringUp, branchNameProblem, externalCooldownFor, MACHINE_KINDS } from "./engine.mjs";
 import { ATTESTATION_PATTERN } from "./profile.mjs";
 
 export const RESERVED_LABELS = new Set(["local", "box"]);
@@ -18,7 +18,6 @@ const RUN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const ENVIRONMENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$/;
-const BRANCH_CHARS_RE = /^[A-Za-z0-9._/-]+$/;
 const DURATION_RE = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i;
 const MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_COUNT = 64;
@@ -38,11 +37,15 @@ const FLAGS = {
   "min-cooldown": ["minCooldown", "duration"],
   clear: ["clear", "bool"],
   keep: ["keep", "bool"],
+  "read-only": ["readOnly", "bool"],
+  "pending-ok": ["pendingOk", "bool"],
+  "swarm-script": ["swarmScript", "path"],
+  "swarm-config": ["swarmConfig", "path"],
   "max-parallel": ["maxParallel", "count"],
   "environment-id": ["environmentId", "environmentId"],
   attest: ["attest", "attest"],
 };
-const PHASE2_FLAGS = new Set(["affinity", "kind", "read-only", "config"]);
+const PHASE2_FLAGS = new Set(["affinity", "kind", "config"]);
 const OUTCOMES = new Set(["ok", "failed", "unreachable"]);
 
 export const COMMANDS = {
@@ -58,10 +61,10 @@ export const COMMANDS = {
   list: { flags: [], positionals: [0, 0], usage: "list", summary: "Return inventory, derived health, leases and slots." },
   observe: { flags: [], positionals: [0, 0], usage: "observe < records.json", summary: "Read T3 observation records (a JSON array) on stdin and update the cache." },
   place: {
-    flags: ["run", "count", "needs", "prefers", "provider", "place", "base", "branch"],
+    flags: ["run", "count", "needs", "prefers", "provider", "place", "base", "branch", "read-only"],
     positionals: [0, 0],
-    usage: "place [--count N] [--run <runId>] [--needs a,b] [--prefers a,b] [--provider <id>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>]",
-    summary: "Select and book placements.",
+    usage: "place [--count N] [--run <runId>] [--needs a,b] [--prefers a,b] [--provider <id>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>] [--read-only]",
+    summary: "Select and book placements. With --run, base defaults to swarm/<runId> and each placement gets its own worker branch swarm/<runId>--w-<slot>. --read-only hands a detached worktree, no branch, findings in the final message.",
   },
   done: {
     flags: ["slot", "outcome", "min-cooldown"],
@@ -79,11 +82,18 @@ export const COMMANDS = {
   cooldown: { flags: [], positionals: [2, 2], usage: "cooldown <label> <duration>", summary: "Set an explicit machine deadline." },
   "clear-cooldown": { flags: [], positionals: [1, 1], usage: "clear-cooldown <label>", summary: "Clear manual or automatic cooldown and reset the failure streak." },
   acquire: {
-    flags: ["run", "count", "needs"],
+    flags: ["run", "count", "needs", "pending-ok"],
     required: ["run"],
     positionals: [0, 0],
-    usage: "acquire --run <runId> [--count N] [--needs a,b]",
-    summary: "Lease distinct ready boxes to a run. Runs a box's configured bringUp hook when a selected box is down.",
+    usage: "acquire --run <runId> [--count N] [--needs a,b] [--pending-ok]",
+    summary: "Lease distinct ready boxes to a run. Runs a box's configured bringUp hook when a selected box is down. --pending-ok answers a cold cache with ok: true, pending: true and needsObservation (exit 0).",
+  },
+  "swarm-setup": {
+    flags: ["run", "count", "needs", "swarm-script", "swarm-config", "max-parallel"],
+    required: ["run"],
+    positionals: [0, 0],
+    usage: "swarm-setup --run <runId> [--count N] [--needs a,b] [--swarm-script <swarm.mjs>] [--swarm-config <config.json>] [--max-parallel N]",
+    summary: "One step for a swarm Coordinator: acquire, then (with fresh observations) register the leased boxes with swarm boxes register and render the policy line. A cold cache answers status needs_observation (exit 0).",
   },
   release: {
     flags: ["run", "keep"],
@@ -133,10 +143,10 @@ export const COMMANDS = {
     summary: "Validate a probe report and store it as the machine's profile in config.json, under the lock. A new label with --environment-id adds the newly linked box.",
   },
   "policy-line": {
-    flags: ["run", "max-parallel"],
+    flags: ["run", "max-parallel", "swarm-script", "swarm-config"],
     required: ["run"],
     positionals: [0, 0],
-    usage: "policy-line --run <runId> [--max-parallel N]",
+    usage: "policy-line --run <runId> [--max-parallel N] [--swarm-script <swarm.mjs>] [--swarm-config <config.json>]",
     summary: "Render the Boundaries instructions for the run ledgers as { ok, text }.",
   },
 };
@@ -168,24 +178,8 @@ function checkDuration(raw, what) {
   return ms;
 }
 
-// The rules of `git check-ref-format --branch`, restricted further to the characters the router allows inside a
-// worker's shell line. box-router.mjs also asks git itself when git is installed.
-export function branchNameProblem(name) {
-  const s = String(name ?? "");
-  if (!s) return "is empty";
-  if (s.length > 200) return "is longer than 200 characters";
-  if (!BRANCH_CHARS_RE.test(s)) return "may contain only A-Z a-z 0-9 . _ / -";
-  if (s.startsWith("-")) return "may not start with -";
-  if (s.startsWith("/") || s.endsWith("/") || s.includes("//")) return "has an empty path component";
-  if (s.includes("..")) return 'may not contain ".."';
-  if (s.endsWith(".")) return "may not end with .";
-  if (s === "@" || s === "HEAD") return "is reserved";
-  for (const part of s.split("/")) {
-    if (part.startsWith(".")) return "has a component starting with .";
-    if (part.endsWith(".lock")) return "has a component ending in .lock";
-  }
-  return null;
-}
+// Branch-name rules live in engine.mjs (briefs derive names from --run). box-router.mjs also asks git itself.
+export { branchNameProblem };
 
 function checkValue(kind, raw, flag) {
   const v = String(raw);
@@ -229,6 +223,9 @@ function checkValue(kind, raw, flag) {
       return checkDuration(v, `--${flag}`);
     case "environmentId":
       if (!ENVIRONMENT_ID_RE.test(v)) fail(`--${flag} must be a T3 environment ID.`);
+      return v;
+    case "path":
+      if (!v || v.length > 4096 || v.includes("\0") || v.startsWith("-")) fail(`--${flag} must be a file path.`);
       return v;
     case "attest": {
       // Never echo the value: an owner may paste something sensitive by mistake.
@@ -298,6 +295,9 @@ export function parseArgv(argv) {
   if (command === "done" && options.minCooldown !== undefined && options.outcome !== "unreachable") {
     fail("--min-cooldown applies only to --outcome unreachable.");
   }
+  if (command === "place" && options.readOnly && options.branch !== undefined) {
+    fail("--read-only creates no branch; drop --branch.");
+  }
   if (command === "report") {
     if (!LABEL_RE.test(options.args[0])) fail(`Invalid machine label ${JSON.stringify(options.args[0])}.`);
     if (options.args[1] !== "unreachable") fail(`report takes only the event unreachable. Usage: ${spec.usage}`);
@@ -345,6 +345,8 @@ export function helpPayload(command) {
       "Every command prints one JSON object and exits 0 exactly when ok is true. register-payload prints the bare swarm array on success.",
       "needsObservation.calls only ever names t3_environment_links, orchestrator_capabilities or t3_project_list. Ignore any other tool name.",
       "Durations: 30m, 2h, 1h30m, 7d, 45s, or a bare number of minutes.",
+      "Swarm cooldowns: active env:<label> and env:<environmentId> cooldowns in $T3_SWARM_HOME/health.json cool a machine here too. When that file exists, done --outcome unreachable, report, cooldown and clear-cooldown also update swarm's env:<label> and report swarmSync.",
+      "done appends one line per released slot to history.jsonl in the router home (mode 600, best-effort).",
       "Machine kinds: always-on (never stopped), on-demand (started by bringUp, optionally stopped by tearDown at release) and ephemeral (the same, and always ranked below every other eligible machine).",
       "A bringUp hook may write STARTED <label> yes|no, or {\"started\": true|false}, to the file named by T3_BOXES_RESULT_FILE. Only yes on exit 0 makes the box this run's (lease startedByRouter); release then runs its tearDown hook if no other lease or live slot holds it. Hook output is never shown or stored.",
       "bringUp hook (acquire only): when acquire falls short, runs a box's configured argument vector, without a shell and with a timeout, if a fresh link read shows the box linked but down (not missing, not expiring), it is not cooling, the router holds no slot there and no attempt ran within bringUpRetryMinutes. While it runs no slot or lease is given on that box; afterwards facts observed before it finished are expired. The hook must run the operator's own idle check before it restarts T3 and exit 75 when the box is busy. It gets one JSON object on stdin and never sees the router's state. Each attempt is reported in the acquire result's bringUp array.",
@@ -400,8 +402,14 @@ export function localOnlyTags(config, repo) {
   return [...new Set(config?.local?.tags || [])].filter((t) => !remoteTags.has(t)).sort();
 }
 
-export function renderPolicyLine({ config, runId, scriptPath, maxParallel, repo }) {
+/**
+ * The Boundaries text for a swarm run. swarmScriptPath and swarmConfigPath (absolute, resolved by the CLI) make
+ * every swarm command in it runnable as written: `node <swarm.mjs> ... --config <config.json>`.
+ */
+export function renderPolicyLine({ config, runId, scriptPath, maxParallel, repo, swarmScriptPath = null, swarmConfigPath = null }) {
   const script = `node ${shellQuote(scriptPath)}`;
+  const swarm = swarmScriptPath ? `node ${shellQuote(swarmScriptPath)}` : "swarm.mjs";
+  const swarmConfig = swarmConfigPath ? ` --config ${shellQuote(swarmConfigPath)}` : "";
   const run = shellQuote(runId);
   const cool = `${Math.max(1, Math.round(Number(config?.defaults?.cooldownMinutes) || 30))}m`;
   const local = localOnlyTags(config, repo);
@@ -412,18 +420,22 @@ export function renderPolicyLine({ config, runId, scriptPath, maxParallel, repo 
   return [
     "Box routing (t3-box-router). Where this differs from the Lead brief, this wins.",
     "- Place first, then pick. For every worker and every gate:",
-    `  ${script} place --run ${run} --count <n> [--needs <tags>]`,
-    "  Pass each returned label to swarm as --place <label> (--place local for a local placement).",
+    `  ${script} place --run ${run} --count <n> --base ${shellQuote(`swarm/${runId}`)} [--needs <tags>] [--read-only]`,
+    "  Each placement's briefAddendum names its own worker branch. Add --read-only for a task that only reads and",
+    "  reports: its worker gets a detached worktree, pushes nothing and returns findings in its final message.",
+    "  Pass each returned label to swarm as --place <label> (--place local for a local placement):",
+    `  ${swarm} pick-workers <tier:depth> ... --run ${run} --place <label>${swarmConfig}`,
     "  No unpinned swarm picks and no swarm pick with --place box in this run: they bypass the router and book no",
     `  slot. For "any box" (a gate, for example) ask the router: place --run ${run} --place box, then pin its label.`,
+    "  Pin even if your swarm routes unpinned pick-worker(s) through the router itself: done needs place's slot.",
     `- The wave cap of ${maxParallel} covers local placements. Box placements are bounded by the router's slots: pick`,
     "  them in their own call per label, with --force-wave when a box's share is larger than the cap.",
     "- Append each placement's briefAddendum to that worker's task. When the worker returns, or the dispatch fails:",
     `  ${script} done --slot <slotId> --outcome ok|failed|unreachable`,
-    `- Box lost: task_cancel first. Then swarm.mjs cooldown env:<label> ${cool} AND`,
-    `  done --slot <slotId> --outcome unreachable --min-cooldown ${cool}`,
-    `  (or report <label> unreachable --min-cooldown ${cool} when you hold no slot there).`,
-    "  Clearing a cooldown also needs both stores: clear-cooldown <label> here and swarm clear-cooldown env:<label>.",
+    `- Box lost: task_cancel first, then done --slot <slotId> --outcome unreachable --min-cooldown ${cool}`,
+    `  (or report <label> unreachable --min-cooldown ${cool} when you hold no slot there). That also cools swarm's`,
+    "  env:<label>, and clear-cooldown <label> clears both stores. Only when the result's swarmSync is not ok:",
+    `  ${swarm} cooldown env:<label> ${cool}${swarmConfig}`,
     "- place answers needsObservation: if it asks only for t3_environment_links, make that read-only call and send",
     '  the reply to observe on stdin as [{"tool":"t3_environment_links","args":{},"pages":[<the reply>]}].',
     "  For anything else, place on another machine or locally and note it for the Coordinator.",
@@ -485,12 +497,13 @@ export function activeSlotCount(state, label, now, environmentId) {
  * request's hard constraints, has a fresh link read whose verdict (engine.linkVerdict, the same one list and
  * place use) is a recognized down status on a valid link, is not cooling, has no hook running, had no attempt
  * within retryMs, and holds no router slot. A missing link (value null), a gone or expiring link, an unknown
- * status and stale evidence never qualify: facts come first.
+ * status and stale evidence never qualify: facts come first. externalCooldowns (swarm's active env: cooldowns,
+ * store.readSwarmEnvCooldowns) cool a box here exactly like the router's own cooldown.
  * Returns { candidates: [{label, priority, ephemeral}], skipped: [{label, outcome, reason}] }, candidates in rank
  * order: ephemeral boxes last, then priority, then label.
  * outcome is "in-progress" (a hook runs there now), "recent" (inside the retry window) or "skipped".
  */
-export function bringUpCandidates({ config, state, options, repo, now, exclude = new Set(), retryMs = 10 * 60000 }) {
+export function bringUpCandidates({ config, state, options, repo, now, exclude = new Set(), retryMs = 10 * 60000, externalCooldowns = null }) {
   const repoCfg = (repo && config?.repos?.[repo]) || {};
   const needs = [...new Set([...(options?.needs || []), ...(repoCfg.needs || [])])];
   const deny = new Set(repoCfg.deny || []);
@@ -531,6 +544,11 @@ export function bringUpCandidates({ config, state, options, repo, now, exclude =
       skip(label, `Cooling until ${new Date(ts(until)).toISOString()}. clear-cooldown first to allow a bring-up.`);
       continue;
     }
+    const swarmCooling = externalCooldownFor(externalCooldowns, label, m.environmentId, now);
+    if (swarmCooling) {
+      skip(label, `Cooling until ${new Date(swarmCooling.until).toISOString()} (swarm cooldown ${swarmCooling.key}). clear-cooldown first to allow a bring-up.`);
+      continue;
+    }
     const last = state?.bringUp?.[label];
     // The retry window throttles bring-ups only: a box torn down at release may be brought up again at once.
     if (last && last.hook !== "tearDown" && last.finishedAt != null && ts(last.finishedAt) + retryMs > now) {
@@ -563,10 +581,11 @@ export function bringUpCandidates({ config, state, options, repo, now, exclude =
  *   limit       how many hooks this acquisition may start (its shortfall)
  *   unusable    Map label -> problem, for hooks whose executable failed the check made before the transaction
  *   makeClaim   (label) -> claim record { id, run, pid, startedAt, deadline }; environmentId is added from config
+ *   externalCooldowns  swarm's active env: cooldowns, as for bringUpCandidates
  * Returns { state, claimed: [{label, claim}], report: [{label, outcome, detail}] }.
  */
-export function planBringUps({ config, state, options, repo, now, exclude, retryMs, limit, unusable = new Map(), makeClaim }) {
-  const { candidates, skipped } = bringUpCandidates({ config, state, options, repo, now, exclude, retryMs });
+export function planBringUps({ config, state, options, repo, now, exclude, retryMs, limit, unusable = new Map(), makeClaim, externalCooldowns = null }) {
+  const { candidates, skipped } = bringUpCandidates({ config, state, options, repo, now, exclude, retryMs, externalCooldowns });
   const report = skipped.map((s) => ({ label: s.label, outcome: s.outcome, detail: s.reason }));
   const claimed = [];
   let bringUp = { ...(state?.bringUp || {}) };

@@ -19,7 +19,7 @@
  */
 
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -54,7 +54,7 @@ const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 
 // Commands whose decision depends on link freshness. The t3 CLI refresh (when available) runs before them.
 const REFRESH_COMMANDS = new Set(["place", "acquire", "list", "doctor", "register-payload"]);
-const REPO_COMMANDS = new Set(["place", "acquire", "list", "doctor", "register-payload", "policy-line"]);
+const REPO_COMMANDS = new Set(["place", "acquire", "list", "doctor", "register-payload", "policy-line", "swarm-setup"]);
 // Commands whose result reports linked boxes without a fresh profile (informational, never blocking).
 const PROFILE_REPORT_COMMANDS = new Set(["place", "acquire", "list"]);
 
@@ -204,13 +204,15 @@ function cleanPatch(patch) {
 }
 
 // One transaction: merge refreshed facts onto the latest observations, then decide. place, acquire and list also
-// report linked boxes without a fresh profile; that never changes the decision or ok.
+// report linked boxes without a fresh profile; that never changes the decision or ok. Swarm's active env:
+// cooldowns are read first (lock-free, read-only) and cool machines for this decision only.
 async function decideWith(command, { config, options, repo, patch }) {
+  const externalCooldowns = store.readSwarmEnvCooldowns(store.resolveSwarmHome());
   return transaction(config, (state, now) => {
     const clean = cleanPatch(patch);
     let merged = facts.mergeFactPatch(config, state, clean, now);
     if (clean?.[profile.DISCOVERY_PATCH_KEY]) merged = profile.recordDiscovered(merged, clean[profile.DISCOVERY_PATCH_KEY]);
-    const decision = engine.decide(command, { config, state: merged, options, repo, now, newId });
+    const decision = engine.decide(command, { config, state: merged, options, repo, now, newId, externalCooldowns });
     const out = command === "acquire" ? lifecycle.adoptAfterAcquire(decision, options.run, now, config) : decision;
     const result = out?.result;
     if (!PROFILE_REPORT_COMMANDS.has(command) || !result || typeof result !== "object" || Array.isArray(result)) return out;
@@ -295,6 +297,8 @@ async function acquireWithBringUp({ config, options, repo }) {
     if (problem) unusable.set(label, problem);
   }
   const leased = new Set((Array.isArray(result?.machines) ? result.machines : []).map((m) => m?.label));
+  // A box swarm cooled (lost mid-run) must not be restarted by its hook, just as one the router cooled.
+  const externalCooldowns = store.readSwarmEnvCooldowns(store.resolveSwarmHome());
   const plan = await transaction(config, (state, now) => {
     const planned = planBringUps({
       config,
@@ -306,6 +310,7 @@ async function acquireWithBringUp({ config, options, repo }) {
       retryMs: retryWindowMs(config),
       limit: shortfall,
       unusable,
+      externalCooldowns,
       makeClaim: (label) => ({
         id: newId(),
         run: options.run ?? null,
@@ -359,7 +364,109 @@ function withBringUp(result, report) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// t3-swarm: locating its CLI and keeping its env: cooldowns in step with the router's
+//
+// The router never writes swarm's health.json itself: it runs swarm's own cooldown and clear-cooldown commands,
+// which take swarm's lock. Each step is best-effort and bounded, and only runs when health.json exists (a swarm is
+// in use on this machine); its outcome is reported as swarmSync and never changes ok.
+
+const SWARM_TIMEOUT_MS = 15_000;
+const SIBLING_SWARM_SCRIPT = path.resolve(path.dirname(SCRIPT_PATH), "../../t3-swarm/scripts/swarm.mjs");
+
+/**
+ * The swarm CLI and config to use: --swarm-script, else scriptPath in $T3_SWARM_HOME/config.json, else this
+ * skill's sibling t3-swarm/scripts/swarm.mjs. Config: --swarm-config, else $T3_SWARM_HOME/config.json when present.
+ * Returns { home, script (absolute or null), config (absolute or null), problem? }.
+ */
+function resolveSwarm(options = {}) {
+  const home = store.resolveSwarmHome();
+  const defaultConfig = path.join(home, "config.json");
+  const saved = readJsonFile(defaultConfig);
+  const config = options.swarmConfig ? path.resolve(options.swarmConfig) : fs.existsSync(defaultConfig) ? defaultConfig : null;
+  if (options.swarmConfig && !fs.existsSync(config)) return { home, script: null, config, problem: `--swarm-config ${config} does not exist.` };
+  if (options.swarmScript) {
+    const script = path.resolve(options.swarmScript);
+    return fs.existsSync(script) ? { home, script, config } : { home, script: null, config, problem: `--swarm-script ${script} does not exist.` };
+  }
+  const candidates = [typeof saved?.scriptPath === "string" && path.isAbsolute(saved.scriptPath) ? saved.scriptPath : null, SIBLING_SWARM_SCRIPT];
+  const script = candidates.find((p) => p && fs.existsSync(p)) ?? null;
+  return script ? { home, script, config } : { home, script: null, config, problem: "No swarm.mjs found: pass --swarm-script, or set scriptPath in the swarm config." };
+}
+
+/** Run swarm.mjs with fixed arguments (no shell) and parse its one JSON object. */
+function runSwarm(swarm, args, input) {
+  const p = spawnSync(process.execPath, [swarm.script, ...args, ...(swarm.config ? ["--config", swarm.config] : [])], {
+    input: input ?? "",
+    encoding: "utf8",
+    timeout: SWARM_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  if (p.error) return { ok: false, error: `swarm ${args[0]} did not run: ${errorMessage(p.error)}` };
+  let json = null;
+  try {
+    json = JSON.parse(p.stdout);
+  } catch {
+    // reported below
+  }
+  if (p.status !== 0 || !json || json.ok === false) {
+    return { ok: false, error: `swarm ${args.slice(0, 2).join(" ")} failed (exit ${p.status ?? p.signal})${json?.error ? `: ${String(json.error).slice(0, 300)}` : ""}.` };
+  }
+  return { ok: true, json };
+}
+
+/**
+ * Mirror a router cooldown into swarm (env:<label> until the same time), or clear it there (env:<label> and
+ * env:<environmentId>). Returns the swarmSync report.
+ */
+function syncSwarmCooldown(config, label, untilIso) {
+  const swarm = resolveSwarm();
+  const health = store.swarmHealthPath(swarm.home);
+  if (!fs.existsSync(health)) return { skipped: `No swarm health store at ${health}.` };
+  if (!swarm.script) return { ok: false, error: swarm.problem, manual: untilIso ? `swarm cooldown env:${label} --until ${untilIso}` : `swarm clear-cooldown env:${label}` };
+  if (untilIso) {
+    const r = runSwarm(swarm, ["cooldown", `env:${label}`, "--until", untilIso, "--reason", "box-router"]);
+    return r.ok ? { ok: true, set: [`env:${label}`], until: untilIso } : { ok: false, error: r.error, manual: `swarm cooldown env:${label} --until ${untilIso}` };
+  }
+  const active = store.readSwarmEnvCooldowns(swarm.home);
+  const envId = config.machines?.[label]?.environmentId;
+  const keys = [`env:${label}`, ...(envId ? [`env:${envId}`] : [])].filter((k) => Object.prototype.hasOwnProperty.call(active, k));
+  const cleared = [];
+  for (const key of keys) {
+    const r = runSwarm(swarm, ["clear-cooldown", key]);
+    if (!r.ok) return { ok: false, error: r.error, cleared, manual: `swarm clear-cooldown ${key}` };
+    cleared.push(key);
+  }
+  return { ok: true, cleared };
+}
+
+function withSwarmSync(result, sync) {
+  if (!result || typeof result !== "object" || result.ok !== true || !sync) return result;
+  return { ...result, swarmSync: sync };
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // Commands
+
+// done: decide, then append the released slot to history.jsonl and, for unreachable, cool the box in swarm too.
+async function cmdDone(config, options) {
+  let record = null;
+  const result = await transaction(config, (state, now) => {
+    const out = engine.decide("done", { config, state, options, now, newId });
+    if (out.result?.released === true) record = engine.doneHistoryRecord(options.slot, state.slots[options.slot], options.outcome, now);
+    return out;
+  });
+  if (record && result?.ok === true) store.appendHistory(HOME, record);
+  if (result?.ok === true && result.cooldownUntil && result.label) return withSwarmSync(result, syncSwarmCooldown(config, result.label, result.cooldownUntil));
+  return result;
+}
+
+// report, cooldown and clear-cooldown: decide, then mirror the outcome into swarm's env:<label> cooldown.
+async function cmdCooldownCommand(command, config, options) {
+  const result = await decideWith(command, { config, options, repo: null, patch: null });
+  if (result?.ok !== true) return result;
+  return withSwarmSync(result, syncSwarmCooldown(config, result.label, command === "clear-cooldown" ? null : result.cooldownUntil));
+}
 
 async function loadConfigOrError() {
   try {
@@ -369,9 +476,9 @@ async function loadConfigOrError() {
   }
 }
 
-function swarmMaxParallel() {
-  const swarmHome = process.env.T3_SWARM_HOME || path.join(os.homedir(), ".t3", "swarm");
-  const n = Number(readJsonFile(path.join(swarmHome, "config.json"))?.defaults?.maxParallelWorkers);
+/** defaults.maxParallelWorkers from the swarm config in use (resolveSwarm), else swarm's default of 4. */
+function swarmMaxParallel(configPath = path.join(store.resolveSwarmHome(), "config.json")) {
+  const n = Number(readJsonFile(configPath)?.defaults?.maxParallelWorkers);
   return Number.isInteger(n) && n > 0 ? n : 4;
 }
 
@@ -461,19 +568,73 @@ async function cmdDiscover() {
   return facts.discover(config, records ? { records } : undefined);
 }
 
-async function cmdPolicyLine(config, options, repo) {
+function policyLineFor(config, options, repo, swarm) {
   const scriptPath = typeof config.scriptPath === "string" && path.isAbsolute(config.scriptPath) ? config.scriptPath : SCRIPT_PATH;
-  const maxParallel = options.maxParallel ?? swarmMaxParallel();
-  const text = renderPolicyLine({ config, runId: options.run, scriptPath, maxParallel, repo });
-  const out = { ok: true, text };
+  const maxParallel = options.maxParallel ?? swarmMaxParallel(swarm.config ?? undefined);
+  return renderPolicyLine({ config, runId: options.run, scriptPath, maxParallel, repo, swarmScriptPath: swarm.script, swarmConfigPath: swarm.config });
+}
+
+async function cmdPolicyLine(config, options, repo) {
+  const swarm = resolveSwarm(options);
+  if (swarm.problem && (options.swarmScript || options.swarmConfig)) return { ok: false, error: swarm.problem };
+  const out = { ok: true, text: policyLineFor(config, options, repo, swarm) };
+  const warnings = [];
+  if (!swarm.script) warnings.push(`${swarm.problem} Swarm commands in the text use the bare name swarm.mjs.`);
   const snap = await snapshot(config);
   if (!snapshotOrError(snap)) {
     const lease = snap.state.leases?.[options.run];
     if (!lease || !(ts(lease.expiresAt) > snap.now)) {
-      out.warnings = [`Run ${options.run} holds no lease. Leads can still place locally; acquire boxes first for remote work.`];
+      warnings.push(`Run ${options.run} holds no lease. Leads can still place locally; acquire boxes first for remote work.`);
     }
   }
+  if (warnings.length) out.warnings = warnings;
   return out;
+}
+
+// acquire --pending-ok: a cold cache is an expected state, not a failure. The default stays ok: false, exit 1.
+function pendingOkResult(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result) || result.ok !== false || !result.needsObservation) return result;
+  const { ok, error, pending, ...rest } = result;
+  return { ok: true, pending: true, ...rest, pendingMachines: pending ?? [], note: error };
+}
+
+/**
+ * swarm-setup: the Coordinator's one step. acquire (with bring-up); on a cold cache answer needs_observation (ok,
+ * exit 0) so the caller observes and runs it again. With fresh facts: build the register payload in memory, pass
+ * it to `swarm boxes register` on stdin (never an empty or error payload), and render the policy line.
+ */
+async function cmdSwarmSetup(config, options, repo) {
+  const swarm = resolveSwarm(options);
+  if (!swarm.script || (options.swarmConfig && swarm.problem)) return { ok: false, status: "no_swarm", error: swarm.problem };
+  const run = options.run;
+  const acquired = await acquireWithBringUp({ config, options, repo });
+  const extras = (r) => ({
+    ...(r?.bringUp ? { bringUp: r.bringUp } : {}),
+    ...(r?.droppedStartedBoxes ? { droppedStartedBoxes: r.droppedStartedBoxes, cleanup: r.cleanup } : {}),
+    unprofiledBoxes: r?.unprofiledBoxes ?? [],
+  });
+  const needsObservation = (r) => ({ ok: true, status: "needs_observation", run, needsObservation: r.needsObservation, pending: r.pending ?? [], observe: engine.OBSERVE_COMMAND, ...extras(r) });
+  if (acquired?.needsObservation) return needsObservation(acquired);
+  if (acquired?.ok !== true) return { ...acquired, status: "no_boxes", run };
+
+  const payload = await decideWith("register-payload", { config, options: { run }, repo, patch: null });
+  if (!Array.isArray(payload)) return payload?.needsObservation ? needsObservation({ ...payload, ...extras(acquired) }) : { ...payload, ok: false, status: "register_failed", run };
+  if (!payload.length) return { ok: false, status: "register_failed", run, error: "The leased boxes gave an empty registration; nothing was registered." };
+  const reg = runSwarm(swarm, ["boxes", "register", "--run", run, "-"], JSON.stringify(payload));
+  if (!reg.ok) return { ok: false, status: "register_failed", run, machines: acquired.machines, error: reg.error };
+  return {
+    ok: true,
+    status: "ready",
+    run,
+    machines: acquired.machines,
+    registered: reg.json,
+    policyLine: policyLineFor(config, options, repo, swarm),
+    errors: acquired.errors ?? [],
+    ...(acquired.shortfall ? { shortfall: acquired.shortfall } : {}),
+    expiresAt: acquired.expiresAt,
+    swarm: { script: swarm.script, config: swarm.config },
+    ...extras(acquired),
+  };
 }
 
 async function cmdDoctor(config, options, repo, patch) {
@@ -526,7 +687,11 @@ async function main(argv) {
   if (command === "observe") return cmdObserve(config);
   const repo = REPO_COMMANDS.has(command) ? currentRepoKey() : null;
   if (command === "policy-line") return cmdPolicyLine(config, options, repo);
-  if (command === "acquire") return acquireWithBringUp({ config, options, repo });
+  if (command === "acquire") {
+    const result = await acquireWithBringUp({ config, options, repo });
+    return options.pendingOk ? pendingOkResult(result) : result;
+  }
+  if (command === "swarm-setup") return cmdSwarmSetup(config, options, repo);
   if (command === "release" || command === "keep-alive") {
     const deps = {
       transaction: (fn) => transaction(config, fn),
@@ -551,6 +716,8 @@ async function main(argv) {
     patch = await refreshPatch(config, snap.state);
   }
   if (command === "doctor") return cmdDoctor(config, options, repo, patch);
+  if (command === "done") return cmdDone(config, options);
+  if (["report", "cooldown", "clear-cooldown"].includes(command)) return cmdCooldownCommand(command, config, options);
   const result = await decideWith(command, { config, options, repo, patch });
   return command === "place" ? lifecycle.annotatePlacement(config, result) : result;
 }

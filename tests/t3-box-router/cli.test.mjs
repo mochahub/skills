@@ -43,6 +43,8 @@ test("parseArgv converts flags to camelCase options", () => {
   assert.equal(done.minCooldown, 3600000);
   assert.equal(parseArgv(["register-payload", "--run", "r1", "--clear"]).options.clear, true);
   assert.equal(parseArgv([]).command, "help");
+  assert.equal(parseArgv(["place", "--run", "r1", "--read-only"]).options.readOnly, true);
+  assert.throws(() => parseArgv(["place", "--read-only", "--branch", "x"]), UsageError);
 });
 
 test("parseArgv rejects bad input before any state change", () => {
@@ -150,6 +152,22 @@ test("bringUpCandidates picks only down, idle, matching boxes with fresh evidenc
   const stale = { ...state, observations: { "home-box": { environmentId: "env-1", link: env(NOW - 2000, NOW - 1000, { status: "unreachable" }) } } };
   r = bringUpCandidates({ config, state: stale, options: {}, repo: null, now: NOW });
   assert.match(r.skipped.find((s) => s.label === "home-box").reason, /No fresh link/);
+});
+
+test("bringUpCandidates honors swarm env: cooldowns by label or environmentId", () => {
+  const down = (id) => ({ environmentId: id, link: env(NOW, NOW + 900000, { status: "unreachable", expiresAt: "2031-01-01T00:00:00Z" }) });
+  const state = { observations: { "home-box": down("env-1"), "spare-box": down("env-2") }, health: {}, slots: {} };
+  const until = iso(NOW + 3600000);
+  const externalCooldowns = { "env:home-box": until, "env:env-2": until, "env:other": until };
+  const r = bringUpCandidates({ config, state, options: {}, repo: null, now: NOW, externalCooldowns });
+  assert.deepEqual(r.candidates, []);
+  assert.match(r.skipped.find((s) => s.label === "home-box").reason, /swarm cooldown env:home-box/);
+  assert.match(r.skipped.find((s) => s.label === "spare-box").reason, /swarm cooldown env:env-2/);
+  // An expired swarm cooldown does not block.
+  const later = bringUpCandidates({ config, state, options: {}, repo: null, now: NOW, externalCooldowns: { "env:home-box": iso(NOW - 1) } });
+  assert.ok(later.candidates.some((c) => c.label === "home-box"));
+  const planned = planBringUps({ config, state, options: {}, repo: null, now: NOW, exclude: new Set(), retryMs: 0, limit: 2, externalCooldowns, makeClaim: () => ({ id: "c" }) });
+  assert.deepEqual(planned.claimed, []);
 });
 
 test("acquireShortfall ignores pending facts", () => {

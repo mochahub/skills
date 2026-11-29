@@ -8,18 +8,27 @@
  *   - os.platform(), os.arch(), the CPU count and total memory;
  *   - whether named files and directories exist (/sys/class/drm vendor IDs, /proc/driver/nvidia/gpus,
  *     /Applications/Xcode.app, the Android SDK's adb, Godot.app), and the xcode-select link;
- *   - whether named executables are on PATH (Xvfb, xvfb-run, godot, docker, gh, adb), by file mode only;
+ *   - AMD VRAM totals in /sys/class/drm/card<N>/device/mem_info_vram_{total,used}, and the Linux boot ID in
+ *     /proc/sys/kernel/random/boot_id;
+ *   - whether named executables are on PATH (Xvfb, xvfb-run, godot, docker, gh, adb, uv, magick, convert, rg,
+ *     python3, nvidia-smi), by file mode only;
  *   - these environment variables only: PATH, PATHEXT, HOME, DISPLAY, WAYLAND_DISPLAY, ANDROID_HOME,
  *     ANDROID_SDK_ROOT, DEVELOPER_DIR.
- * It runs no programs, makes no network requests and writes nothing. It never looks for credentials, environment
- * files, key stores or sign-ins (no gh auth, keychain, ssh or env dump). Credential capabilities are reported only
- * when the owner declares them with --attest cred:<name>=true|false or --attest secret:<name>=true|false.
+ * It runs only the fixed argument vectors in PROBE_COMMANDS, without a shell, with a 5 s timeout, stdin and stderr
+ * closed and an environment of PATH and HOME only: `python3 -c "import PIL"` and `python3 -c "import numpy"` (exit
+ * status only) and `nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits` (numbers only). It makes no
+ * network requests and writes nothing. It never looks for credentials, environment files, key stores or sign-ins
+ * (no gh auth, keychain, ssh or env dump). Credential capabilities are reported only when the owner declares them
+ * with --attest cred:<name>=true|false or --attest secret:<name>=true|false.
  *
  * Output: one JSON object { kind: "t3-box-router-probe", version: 1, probedAt, os, arch, cpuCores, ramGb,
- * gpu: { count, vendor }, display: { native, virtual }, tools: { xcode, ios-sim, android-sdk, godot, docker, gh },
- * attestations? }. Feed it to `box-router apply-probe <label> [--environment-id <id>]` on the orchestrating machine.
+ * gpu: { count, vendor, freeVramMb? }, display: { native, virtual }, tools: { xcode, ios-sim, android-sdk, godot,
+ * docker, gh }, extraTools: { pil, numpy, uv, magick, rg }, bootId?, attestations? }. freeVramMb (the largest free
+ * VRAM of one GPU, in MiB) and bootId appear only when read. Feed it to `box-router apply-probe <label>
+ * [--environment-id <id>]` on the orchestrating machine.
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import nodeOs from "node:os";
 import path from "node:path";
@@ -30,6 +39,19 @@ export const PROBE_VERSION = 1;
 const ATTESTATION_PATTERN = /^(?:cred|secret):[a-z0-9][a-z0-9._-]{0,56}$/;
 const ENV_KEYS = ["PATH", "PATHEXT", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DEVELOPER_DIR"];
 const PCI_VENDORS = { "0x10de": "nvidia", "0x1002": "amd", "0x1022": "amd", "0x8086": "intel" };
+
+const BOOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_VRAM_MB = 1 << 20;
+
+/**
+ * The only programs the probe runs, by key: fixed argument vectors (no shell, no caller input). Python imports
+ * report presence by exit status; nvidia-smi prints free memory per GPU in MiB.
+ */
+export const PROBE_COMMANDS = Object.freeze({
+  pil: Object.freeze(["python3", "-c", "import PIL"]),
+  numpy: Object.freeze(["python3", "-c", "import numpy"]),
+  vram: Object.freeze(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]),
+});
 
 export class AttestError extends Error {}
 
@@ -98,7 +120,25 @@ export function realHost() {
         return null;
       }
     },
+    // One of PROBE_COMMANDS by key. Returns { ok, stdout } (stdout capped at 4 KiB), or null when it cannot run.
+    run: (key) => {
+      if (!Object.prototype.hasOwnProperty.call(PROBE_COMMANDS, key)) return null;
+      const [cmd, ...args] = PROBE_COMMANDS[key];
+      const childEnv = {};
+      for (const k of ["PATH", "HOME"]) if (typeof env[k] === "string") childEnv[k] = env[k];
+      try {
+        const stdout = execFileSync(cmd, args, { env: childEnv, encoding: "utf8", timeout: 5000, maxBuffer: 4096, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+        return { ok: true, stdout: String(stdout).slice(0, 4096) };
+      } catch (e) {
+        return e?.code === "ENOENT" ? null : { ok: false, stdout: "" };
+      }
+    },
   };
+}
+
+/** Run one PROBE_COMMANDS entry through the host, or null when the host cannot run programs. */
+function runProbe(host, key) {
+  return typeof host.run === "function" ? host.run(key) : null;
 }
 
 function onPath(host, name) {
@@ -112,16 +152,66 @@ function detectGpu(host) {
   if (host.platform === "darwin") return host.arch === "arm64" ? { count: 1, vendor: "apple" } : { count: 0, vendor: null };
   if (host.platform !== "linux") return { count: 0, vendor: null };
   const nvidia = host.readdir("/proc/driver/nvidia/gpus").length;
-  if (nvidia > 0) return { count: nvidia, vendor: "nvidia" };
-  const vendors = [];
+  if (nvidia > 0) return withFreeVram({ count: nvidia, vendor: "nvidia" }, nvidiaFreeVramMb(host));
+  const cards = [];
   for (const card of host.readdir("/sys/class/drm")) {
     if (!/^card\d+$/.test(card)) continue;
     const id = (host.readText(`/sys/class/drm/${card}/device/vendor`) || "").trim().toLowerCase();
-    vendors.push(PCI_VENDORS[id] || "other");
+    cards.push({ card, vendor: PCI_VENDORS[id] || "other" });
   }
-  if (!vendors.length) return { count: 0, vendor: null };
-  const vendor = ["nvidia", "amd", "intel"].find((v) => vendors.includes(v)) || "other";
-  return { count: vendors.filter((v) => v === vendor).length, vendor };
+  if (!cards.length) return { count: 0, vendor: null };
+  const vendor = ["nvidia", "amd", "intel"].find((v) => cards.some((c) => c.vendor === v)) || "other";
+  const mine = cards.filter((c) => c.vendor === vendor);
+  const gpu = { count: mine.length, vendor };
+  return vendor === "amd" ? withFreeVram(gpu, amdFreeVramMb(host, mine.map((c) => c.card))) : gpu;
+}
+
+function withFreeVram(gpu, freeVramMb) {
+  return Number.isInteger(freeVramMb) ? { ...gpu, freeVramMb } : gpu;
+}
+
+/** Largest free VRAM of one GPU in MiB from nvidia-smi, or null when it is absent or prints anything unexpected. */
+function nvidiaFreeVramMb(host) {
+  if (!onPath(host, "nvidia-smi")) return null;
+  const res = runProbe(host, "vram");
+  if (!res?.ok) return null;
+  const lines = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!lines.length || !lines.every((l) => /^\d{1,7}$/.test(l))) return null;
+  const free = Math.max(...lines.map(Number));
+  return free <= MAX_VRAM_MB ? free : null;
+}
+
+/** Largest free VRAM of one AMD card in MiB from sysfs (amdgpu), or null. */
+function amdFreeVramMb(host, cards) {
+  let best = null;
+  for (const card of cards) {
+    const total = Number((host.readText(`/sys/class/drm/${card}/device/mem_info_vram_total`) || "").trim());
+    const used = Number((host.readText(`/sys/class/drm/${card}/device/mem_info_vram_used`) || "").trim());
+    if (!Number.isSafeInteger(total) || !Number.isSafeInteger(used) || total <= 0 || used < 0 || used > total) continue;
+    const free = Math.floor((total - used) / 2 ** 20);
+    if (free <= MAX_VRAM_MB && (best === null || free > best)) best = free;
+  }
+  return best;
+}
+
+/** The kernel's boot ID on Linux, when readable: it changes on every reboot. */
+function bootId(host) {
+  if (host.platform !== "linux") return null;
+  const id = (host.readText("/proc/sys/kernel/random/boot_id") || "").trim().toLowerCase();
+  return BOOT_ID_RE.test(id) ? id : null;
+}
+
+/** Python, media and search tools often needed on boxes: presence only. */
+function extraTools(host) {
+  const python = onPath(host, "python3");
+  const imports = (key) => python && runProbe(host, key)?.ok === true;
+  return {
+    pil: imports("pil"),
+    numpy: imports("numpy"),
+    uv: onPath(host, "uv"),
+    magick: onPath(host, "magick") || (host.platform !== "win32" && onPath(host, "convert")),
+    rg: onPath(host, "rg"),
+  };
 }
 
 function xcodeDeveloperDir(host) {
@@ -167,7 +257,10 @@ export function probeMachine({ host = realHost(), attestations = {}, now = Date.
       docker: onPath(host, "docker"),
       gh: onPath(host, "gh"),
     },
+    extraTools: extraTools(host),
   };
+  const boot = bootId(host);
+  if (boot) report.bootId = boot;
   if (Object.keys(attestations).length) report.attestations = { ...attestations };
   return report;
 }
