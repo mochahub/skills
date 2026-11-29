@@ -20,6 +20,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { acquireLock, releaseLock, withLockSync } from "./swarm-lock.mjs";
+import { OUTCOMES, applyOutcome, decayFactor, decayTable, normalizeOutcome, appendHistory } from "./swarm-outcomes.mjs";
+import { readRouter, routerCooldown, activeLease, routerScript, routerPlace, routerRelease } from "./swarm-router.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT_PATH), "..");
@@ -32,6 +35,7 @@ const LOCK_PATH = path.join(SWARM_HOME, "health.lock");
 const RUNS_DIR = path.join(SWARM_HOME, "runs");
 const ARCHIVE_DIR = path.join(SWARM_HOME, "archive");
 const HOOKS_PATH = path.join(SWARM_HOME, "hooks.mjs");
+const HISTORY_PATH = path.join(SWARM_HOME, "history.jsonl");
 
 const DEPTH_ORDER = ["low", "medium", "high", "deep"];
 const VALID_TIERS = ["heavy", "balanced", "fast"];
@@ -49,15 +53,28 @@ const KNOWN_COMMANDS = new Set([
   "cooldown",
   "clear-cooldown",
   "boxes",
+  "report",
+  "clear-outcomes",
 ]);
 const DEFAULT_BUCKET_ALIASES = {
   "openai-codex": "codex",
 };
 const MAX_COOLDOWN_MINUTES = 10080; // 7 days
-const DEFAULT_STATUS_UPDATE_MINUTES = 15;
+const DEFAULT_STATUS_UPDATE_MINUTES = 30;
 const MAX_STATUS_UPDATE_MINUTES = 1440; // 24 hours
+const HEALTH_LOCK_TIMEOUT_MS = Number(process.env.T3_SWARM_LOCK_TIMEOUT_MS) > 0 ? Number(process.env.T3_SWARM_LOCK_TIMEOUT_MS) : 30_000;
 
+const DEFAULT_QUOTA_SKIP_HOURS = 4;
+const LEAD_AUTO_FAILOVER_MS = 5 * 60_000; // a Lead that hits quota this soon after dispatch did no real work
+const WAVE_TTL_MS = 2 * 3_600_000;
+const STALE_RUN_MS = 24 * 3_600_000;
+
+// The optional user quota hook (~/.t3/swarm/hooks.mjs). Its failures never block a pick (fail open, so
+// orchestration can't wedge on a broken hook), but they are never silent either: a load failure is kept in
+// `hookError` (doctor reports it) and each runtime failure lands in `hookWarnings` on the pick output.
 let cachedHooks = undefined;
+let hookError = null;
+const hookWarnings = [];
 async function loadHooks() {
   if (cachedHooks !== undefined) return cachedHooks;
   if (!fs.existsSync(HOOKS_PATH)) {
@@ -67,8 +84,10 @@ async function loadHooks() {
   try {
     cachedHooks = await import(pathToFileURL(HOOKS_PATH).href);
     return cachedHooks;
-  } catch {
+  } catch (err) {
     cachedHooks = null;
+    hookError = { phase: "load", path: HOOKS_PATH, message: err instanceof Error ? err.message : String(err) };
+    hookWarnings.push(`hooks.mjs failed to load (${hookError.message}); quota checks are off until it's fixed.`);
     return null;
   }
 }
@@ -79,12 +98,23 @@ async function checkQuota(provider, model, bucket) {
     try {
       const res = await hooks.checkQuota(provider, model, bucket);
       if (res && typeof res.available === "boolean") return res;
-    } catch {
-      // Fail open on user hook errors so orchestration doesn't hard-lock
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      hookError ||= { phase: "checkQuota", path: HOOKS_PATH, message };
+      hookWarnings.push(`checkQuota(${provider}, ${model}, ${bucket}) threw: ${message}. Treated as available.`);
     }
   }
   return { available: true };
 }
+// The config the current command loaded (for pruning windows read while health.json is loaded).
+let activeConfig = null;
+function quotaSkipHours(config = activeConfig) {
+  const h = config?.defaults?.quotaSkipHours;
+  return typeof h === "number" && Number.isFinite(h) && h >= 0 ? h : DEFAULT_QUOTA_SKIP_HOURS;
+}
+const quotaSkipMs = (config) => quotaSkipHours(config) * 3_600_000;
+
+const withHookWarnings = (payload) => (hookWarnings.length ? { ...payload, hookWarnings: [...new Set(hookWarnings)] } : payload);
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -95,58 +125,10 @@ function out(obj, exitCode = 0) {
   process.exitCode = exitCode;
 }
 
-function sleepSync(ms) {
-  const sab = new SharedArrayBuffer(4);
-  const view = new Int32Array(sab);
-  Atomics.wait(view, 0, 0, ms);
-}
-
-function acquireLock(timeoutMs = 3000, lockPath = LOCK_PATH) {
-  ensureDir(path.dirname(lockPath));
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      fs.writeFileSync(fd, `${process.pid}\n${new Date().toISOString()}\n`, "utf8");
-      fs.closeSync(fd);
-      return true;
-    } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      // Recover stale lock older than 10 seconds
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > 10_000) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock ${lockPath}`);
-      }
-      sleepSync(25);
-    }
-  }
-}
-
-function releaseLock(lockPath = LOCK_PATH) {
-  try {
-    fs.unlinkSync(lockPath);
-  } catch {
-    // ignore
-  }
-}
-
-// Serialize writers of one file (several Leads post to a run's board at once).
+// Serialize writers of one file (several Leads post to a run's board at once). Token-checked directory
+// lock: a live owner is never broken; one whose PID is gone is (swarm-lock.mjs).
 function withFileLock(filePath, fn) {
-  const lockPath = `${filePath}.lock`;
-  acquireLock(5000, lockPath);
-  try {
-    return fn();
-  } finally {
-    releaseLock(lockPath);
-  }
+  return withLockSync(`${filePath}.lock`, fn, { timeoutMs: 10_000 });
 }
 
 function atomicWriteJson(filePath, data) {
@@ -157,14 +139,14 @@ function atomicWriteJson(filePath, data) {
 }
 
 function loadHealthLocked() {
-  if (!fs.existsSync(HEALTH_PATH)) {
-    return { ok: true, health: { cooldowns: {}, credits: { workers: {}, leads: {}, envs: {} }, leadPicks: {} }, mutated: false };
-  }
-  let raw;
-  try {
-    raw = fs.readFileSync(HEALTH_PATH, "utf8");
-  } catch (err) {
-    return { ok: false, error: `Failed reading ${HEALTH_PATH}: ${err.message}` };
+  const exists = fs.existsSync(HEALTH_PATH);
+  let raw = "{}";
+  if (exists) {
+    try {
+      raw = fs.readFileSync(HEALTH_PATH, "utf8");
+    } catch (err) {
+      return { ok: false, error: `Failed reading ${HEALTH_PATH}: ${err.message}` };
+    }
   }
   let health;
   try {
@@ -192,9 +174,26 @@ function loadHealthLocked() {
   health.credits.leads = isObj(health.credits.leads) ? health.credits.leads : {};
   health.credits.envs = isObj(health.credits.envs) ? health.credits.envs : {};
   health.leadPicks = isObj(health.leadPicks) ? health.leadPicks : {};
+  health.outcomes = isObj(health.outcomes) ? health.outcomes : {};
+  health.recentQuotaErrors = isObj(health.recentQuotaErrors) ? health.recentQuotaErrors : {};
+  health.activeWaves = isObj(health.activeWaves) ? health.activeWaves : {};
 
   const now = Date.now();
   let mutated = false;
+  // Recent quota errors steer Lead picks away from a bucket for defaults.quotaSkipHours (default 4)
+  for (const [bucket, e] of Object.entries(health.recentQuotaErrors)) {
+    if (!e?.at || !(now - Date.parse(e.at) < quotaSkipMs())) {
+      delete health.recentQuotaErrors[bucket];
+      mutated = true;
+    }
+  }
+  // In-flight wave picks expire after 2 hours even if nobody reported them
+  for (const [key, list] of Object.entries(health.activeWaves)) {
+    const live = Array.isArray(list) ? list.filter((w) => w?.at && now - Date.parse(w.at) < WAVE_TTL_MS) : [];
+    if (live.length !== (Array.isArray(list) ? list.length : -1)) mutated = true;
+    if (live.length) health.activeWaves[key] = live;
+    else delete health.activeWaves[key];
+  }
   // Plain round-robin cursors were replaced by weighted credits
   if ("cursors" in health) {
     delete health.cursors;
@@ -217,8 +216,10 @@ function loadHealthLocked() {
   return { ok: true, health, mutated };
 }
 
+// health.json is read-modify-written under LOCK_PATH. The wait is long because a holder may run a quota hook
+// or a `box-router place` call; a dead holder is broken at once, a live one never.
 async function withHealth(fn) {
-  acquireLock();
+  const token = acquireLock(LOCK_PATH, { timeoutMs: HEALTH_LOCK_TIMEOUT_MS });
   try {
     const loaded = loadHealthLocked();
     if (!loaded.ok) return loaded;
@@ -229,7 +230,7 @@ async function withHealth(fn) {
     }
     return result?.payload ?? { ok: true };
   } finally {
-    releaseLock();
+    releaseLock(LOCK_PATH, token);
   }
 }
 
@@ -549,9 +550,58 @@ async function rankLeads(config, health, depth, excludeSet) {
       skipped.push({ ...base, reason: quota.reason || "quota_hook" });
       continue;
     }
-    healthy.push({ lead, bucket, priority, source, weight: baseWeight(config, lead, bucket) });
+    const recent = recentQuotaError(config, health, bucket);
+    healthy.push({ lead, bucket, priority, source, weight: baseWeight(config, lead, bucket), ...(recent ? { recentQuota: recent } : {}) });
   }
   return { healthy, skipped };
+}
+
+// A quota error recorded on this bucket within defaults.quotaSkipHours, or null.
+function recentQuotaError(config, health, bucket) {
+  const e = health.recentQuotaErrors?.[bucket];
+  return e?.at && Date.now() - Date.parse(e.at) < quotaSkipMs(config) ? e : null;
+}
+
+/**
+ * The one Lead-pick path (pick-lead and report --outcome quota's auto-failover): rank, steer away from
+ * buckets that hit a quota error recently (they are used only when no other Lead is healthy), then choose
+ * with run stickiness. Says why a sticky Lead was left (`failoverReason`). Mutates health like chooseLead.
+ */
+async function pickLeadFor(config, health, { depth, excludeSet = new Set(), runId = null, stream = null }) {
+  const ranked = await rankLeads(config, health, depth, excludeSet);
+  const skipped = [...ranked.skipped];
+  const pickKey = runId && stream ? `${runId}#${stream}` : runId;
+  const prior = pickKey ? health.leadPicks[pickKey] : null;
+  // A run's current Lead that is itself healthy stays sticky even if its bucket had a quota error since: a
+  // re-check (e.g. after compaction) must never move a working Lead. Steering applies to fresh picks and to
+  // real failovers (cooldown, --exclude, --failover-reason, report's auto-failover).
+  const keep = prior && !prior.failedReason ? ranked.healthy.find((h) => entryId(h.lead) === prior.id && h.recentQuota) : null;
+  const fresh = ranked.healthy.filter((h) => !h.recentQuota || h === keep);
+  let healthy = ranked.healthy;
+  if (fresh.length && fresh.length < healthy.length) {
+    for (const h of healthy.filter((x) => !fresh.includes(x))) {
+      skipped.push({
+        priority: h.priority, source: h.source, model: h.lead.model, bucket: h.bucket,
+        reason: `recent_quota_error:${h.bucket} (${h.recentQuota.at}${h.recentQuota.model ? `, ${h.recentQuota.model}` : ""})`,
+      });
+    }
+    healthy = fresh;
+  }
+  if (healthy.length === 0) return { ok: false, healthy, skipped };
+  const choice = chooseLead(config, health, healthy, runId, stream);
+  let failoverReason = null;
+  if (choice.failoverFrom) {
+    // provider:model -> the skipped row for that model says why it was left (cooldown, excluded, recent quota)
+    const priorModel = String(choice.failoverFrom).slice(String(choice.failoverFrom).indexOf(":") + 1);
+    failoverReason = prior?.failedReason || skipped.find((x) => x.model === priorModel)?.reason || "unhealthy";
+    health.leadPicks[pickKey].failoverReason = failoverReason;
+  }
+  const onRecent = choice.chosen.recentQuota;
+  return {
+    ok: true, healthy, skipped, choice,
+    ...(failoverReason ? { failoverReason } : {}),
+    ...(onRecent ? { recentQuotaOnBucket: { bucket: choice.chosen.bucket, ...onRecent } } : {}),
+  };
 }
 
 const LEAD_REFUND_WINDOW_MS = 15 * 60_000;
@@ -673,6 +723,8 @@ function buildTarget(config, entry, depth) {
   return { target, depthDropped };
 }
 
+// Flags that never take a value, so `--force-wave fast:low` keeps fast:low as a positional.
+const BOOLEAN_FLAGS = new Set(["force-wave", "read-only", "force", "delete-remote-branch", "help"]);
 function parseFlags(argv) {
   const positional = [];
   const flags = {};
@@ -681,7 +733,7 @@ function parseFlags(argv) {
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith("--")) {
+      if (BOOLEAN_FLAGS.has(key) || !next || next.startsWith("--")) {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -803,6 +855,11 @@ function validateConfig(config) {
   }
   if (config.defaults?.workerDepth && !DEPTH_ORDER.includes(config.defaults.workerDepth)) {
     errors.push(`defaults.workerDepth "${config.defaults.workerDepth}" is invalid.`);
+  }
+
+  const skipH = config.defaults?.quotaSkipHours;
+  if (skipH !== undefined && !(typeof skipH === "number" && Number.isFinite(skipH) && skipH >= 0 && skipH <= 168)) {
+    errors.push("defaults.quotaSkipHours must be a number of hours from 0 to 168.");
   }
 
   const fallback = config.defaults?.leadFallbackToHeavy;
@@ -929,7 +986,7 @@ function validateStatusUpdates(config, errors, warnings) {
       );
     } else if (su.enabled === true && su.intervalMinutes < 5) {
       warnings.push(
-        `statusUpdates.intervalMinutes is short (${su.intervalMinutes}m); 10–15m is recommended to avoid check-in noise.`
+        `statusUpdates.intervalMinutes is short (${su.intervalMinutes}m); 30m is recommended (ticks with no ledger change post nothing).`
       );
     }
   }
@@ -987,16 +1044,12 @@ function validateWeights(config, errors, warnings) {
   }
 }
 
-async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet, batchCounts, where = {}) {
-  const { envs, run: placeRun } = runPlaces();
+// Workers of one tier that may take this pick, and why the others may not. Pure apart from the quota hook.
+async function eligibleWorkers(config, health, tier, depth, excludeSet, where = {}) {
+  const { envs } = runPlaces();
   const pool = config.workers?.[tier] || [];
-  if (pool.length === 0) {
-    return { ok: false, error: `No workers configured for tier "${tier}".` };
-  }
-
   const eligible = [];
   const skipped = [];
-
   for (let i = 0; i < pool.length; i++) {
     const entry = pool[i];
     if (!entry?.provider || !entry?.model) {
@@ -1022,7 +1075,7 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
       skipped.push({ model: entry.model, bucket, reason: quota.reason || "quota_hook" });
       continue;
     }
-    if (envs.length && where.place) {
+    if (envs.length && where.place && !where.delegate) {
       const fitsPlace = (e) => (where.place === "local" ? e.local : where.place === "box" ? !e.local : e.label === where.place || e.id === where.place);
       const ok = envs.some((e) => fitsPlace(e) && !envMisfit(health, e, { provider: entry.provider }));
       if (!ok) {
@@ -1032,7 +1085,56 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
     }
     eligible.push({ entry, bucket, idx: i });
   }
+  return { pool, eligible, skipped };
+}
 
+// Effective weights. A bucket's weight is shared by its eligible models in this tier (so listing two Claude
+// models doesn't double Claude's share); an explicit per-entry `weight` is used as-is. `base` is that share
+// before --avoid and outcome decay (singleBucket looks at it); `weight` is what SWRR uses.
+function weighEligible(config, health, eligible, avoidSet) {
+  const perBucket = new Map();
+  for (const c of eligible) {
+    if (typeof c.entry.weight !== "number") perBucket.set(c.bucket, (perBucket.get(c.bucket) || 0) + 1);
+  }
+  const mult = avoidMultiplier(config);
+  for (const c of eligible) {
+    c.base = typeof c.entry.weight === "number" ? c.entry.weight : bucketWeight(config, c.entry, c.bucket) / perBucket.get(c.bucket);
+    c.avoided = avoidSet.has(c.bucket) || avoidSet.has(c.entry.provider);
+    c.weight = c.base * (c.avoided ? mult : 1);
+    const decay = decayFactor(health.outcomes?.[entryId(c.entry)]);
+    if (decay.factor < 1) {
+      c.decay = decay;
+      c.weight *= decay.factor;
+    }
+  }
+  return eligible;
+}
+
+// Distinct real quota buckets among candidates ({ bucket, base }): weight-0 fallbacks and tiny buckets (total
+// weight < 1) don't count while a bucket of weight >= 1 is eligible.
+function effectiveBuckets(cands) {
+  const totals = new Map();
+  for (const c of cands) totals.set(c.bucket, (totals.get(c.bucket) || 0) + (Number(c.base) || 0));
+  const all = [...totals.keys()];
+  const real = all.filter((b) => totals.get(b) >= 1);
+  if (real.length) return real;
+  const positive = all.filter((b) => totals.get(b) > 0);
+  return positive.length ? positive : all;
+}
+function singleBucketInfo(buckets, scope) {
+  if (buckets.length !== 1) return {};
+  return {
+    singleBucket: true,
+    singleBucketWarning: `All eligible ${scope} candidates sit in one quota bucket ("${buckets[0]}"): --avoid is a no-op and every delegate drains the same quota. Prefer Mode 1 or solo over Mode 2.`,
+  };
+}
+
+async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet, batchCounts, where = {}) {
+  const { envs, run: placeRun } = runPlaces();
+  const { pool, eligible, skipped } = await eligibleWorkers(config, health, tier, depth, excludeSet, where);
+  if (pool.length === 0) {
+    return { ok: false, error: `No workers configured for tier "${tier}".` };
+  }
   if (eligible.length === 0) {
     return {
       ok: false,
@@ -1040,22 +1142,8 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
       skipped,
     };
   }
-
-  // Effective weights. A bucket's weight is shared by its eligible models in this tier (so listing two
-  // Claude models doesn't double Claude's share); an explicit per-entry `weight` is used as-is.
-  const perBucket = new Map();
-  for (const c of eligible) {
-    if (typeof c.entry.weight !== "number") perBucket.set(c.bucket, (perBucket.get(c.bucket) || 0) + 1);
-  }
-  const mult = avoidMultiplier(config);
-  const isAvoided = (c) => avoidSet.has(c.bucket) || avoidSet.has(c.entry.provider);
-  for (const c of eligible) {
-    c.weight =
-      typeof c.entry.weight === "number"
-        ? c.entry.weight
-        : bucketWeight(config, c.entry, c.bucket) / perBucket.get(c.bucket);
-    if (isAvoided(c)) c.weight *= mult;
-  }
+  weighEligible(config, health, eligible, avoidSet);
+  const isAvoided = (c) => c.avoided;
 
   // Optional soft cap on live sessions per bucket in one wave (the avoided Lead/Coordinator session counts).
   const cap = weightsCfg(config).maxSessionsPerBucket;
@@ -1080,18 +1168,25 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
 
   const { target, depthDropped } = buildTarget(config, chosen.entry, depth);
   const round = (n) => Math.round(n * 1000) / 1000;
+  const decayed = Object.fromEntries(eligible.filter((c) => c.decay).map((c) => [entryId(c.entry), c.decay]));
   const pick = {
     ok: true,
     tier,
     depth,
+    provider: chosen.entry.provider,
+    model: chosen.entry.model,
     bucket: chosen.bucket,
     target,
     depthDropped,
     weight: round(chosen.weight),
-    candidates: candidates.map((c) => ({ model: c.entry.model, bucket: c.bucket, weight: round(c.weight) })),
+    candidates: candidates.map((c) => ({ model: c.entry.model, bucket: c.bucket, weight: round(c.weight), ...(c.decay ? { decay: c.decay.factor } : {}) })),
     ...(isAvoided(chosen) ? { onAvoidedBucket: true } : {}),
     ...(capRelaxed ? { capRelaxed: true } : {}),
+    ...(Object.keys(decayed).length ? { outcomeDecay: decayed } : {}),
+    eligibleBuckets: effectiveBuckets(eligible),
+    ...singleBucketInfo(effectiveBuckets(eligible), tier),
   };
+  if (where.delegate) return pick; // the caller books it through box-router
   if (envs.length) {
     const placed = chooseEnvironment(config, health, { provider: chosen.entry.provider, place: where.place, batch: where.envBatch });
     if (placed.error) return { ok: false, error: placed.error, ...(placed.skipped ? { skipped: placed.skipped } : {}) };
@@ -1304,6 +1399,7 @@ function readLease(runId) {
 }
 // The run a pick belongs to: --run, else the swarm/<runId>[--<stream>] branch this checkout is on.
 let runMemo;
+let branchStreamMemo = null;
 function currentRun() {
   if (typeof cliFlags.run === "string") return cliFlags.run;
   if (runMemo !== undefined) return runMemo;
@@ -1314,9 +1410,16 @@ function currentRun() {
     if (rest) {
       const cands = [rest, rest.includes("--") ? rest.slice(0, rest.lastIndexOf("--")) : null].filter(Boolean);
       runMemo = cands.find((c) => fs.existsSync(runLedgerPath(c))) || null;
+      if (runMemo && runMemo !== rest) branchStreamMemo = rest.slice(runMemo.length + 2) || null;
     }
   } catch {}
   return runMemo;
+}
+// The workstream a pick belongs to: --stream, else the swarm/<run>--<stream> branch this checkout is on.
+function currentStream() {
+  if (typeof cliFlags.stream === "string") return slugify(cliFlags.stream).slice(0, 24) || null;
+  currentRun();
+  return typeof cliFlags.run === "string" ? null : branchStreamMemo;
 }
 // Check a `boxes register` payload: the run's boxes from the box skill, with what T3 says each can run.
 function parseRegisterInput(raw) {
@@ -1370,13 +1473,37 @@ function boxSummary(e) {
   };
 }
 
+// t3-box-router's files, read-only (T3_BOXES_HOME or ~/.t3/boxes). One cooldown store: a machine the router
+// has cooled down counts as cooled down here too, so the two never disagree about a box.
+let routerMemo;
+const router = () => (routerMemo ??= readRouter());
+
 const envKey = (env) => `env:${env.label}`;
 function envCooldown(health, env) {
   for (const k of [envKey(env), env.id && `env:${env.id}`].filter(Boolean)) {
     const c = health.cooldowns[k];
     if (c && Date.parse(c.until) > Date.now()) return k;
   }
+  if (routerCooldown(router(), env.label)) return `router-cooldown:${env.label}`;
   return null;
+}
+
+// Machine labels some live run still uses: this machine plus every registered box of every run in runs/.
+function liveEnvLabels() {
+  const labels = new Set(["local"]);
+  try {
+    for (const f of fs.readdirSync(RUNS_DIR)) {
+      if (!f.endsWith(".boxes.json")) continue;
+      for (const m of readLease(f.slice(0, -".boxes.json".length))?.machines || []) labels.add(String(m.label));
+    }
+  } catch {}
+  return labels;
+}
+function pruneEnvCredits(health) {
+  const live = liveEnvLabels();
+  const pruned = Object.keys(health.credits.envs).filter((k) => !live.has(k));
+  for (const k of pruned) delete health.credits.envs[k];
+  return pruned;
 }
 // Why a box can't take this delegate, or null when it can. Correctness only, no policy.
 function envMisfit(health, e, { provider }) {
@@ -1384,7 +1511,7 @@ function envMisfit(health, e, { provider }) {
   if (e.providers && provider && !e.providers.has(provider)) return `provider ${provider} not signed in there`;
   if (!e.projectId) return e.repo ? `no project for ${e.repo} there` : "this checkout has no origin remote, so no project there matches it";
   const cd = envCooldown(health, e);
-  return cd ? `cooldown:${cd}` : null;
+  return cd ? (cd.startsWith("router-cooldown:") ? cd : `cooldown:${cd}`) : null;
 }
 /**
  * Choose where one worker runs: spread evenly over this machine and the run's boxes that can take it.
@@ -1415,6 +1542,7 @@ function chooseEnvironment(config, health, { provider, place = null, batch = nul
     if (!pool.length) return { error: `Can't place on ${e.label}: ${skipped.find((s) => s.environment === e.label)?.reason}.` };
   }
   if (!pool.length) return { error: `Nowhere to run this (${place || "any"}, ${provider}).`, skipped };
+  pruneEnvCredits(health);
   const { chosen } = swrrPick(
     health.credits.envs,
     pool.map((e) => ({ e, id: e.label, weight: 1 })),
@@ -1433,6 +1561,287 @@ function applyPlacement(pick, env, skipped) {
   if (!env.local) pick.placement.note = `Runs in ${env.label}'s own checkout: leave isolation out (T3 refuses "worktree" there) and have the worker start in its own worktree from origin/<branch> (lead-brief: Machines).`;
   if (skipped?.length) pick.placement.skipped = skipped;
   return pick;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Waves: in-flight worker picks per run (or workstream), so the wave cap holds across calls. A pick stays
+// in health.activeWaves[<run>[#<stream>]] until `report` names it (or 2 hours pass). Only picks that run on
+// this machine count against the cap; box placements are bounded by the router's slots.
+// ---------------------------------------------------------------------------------------------------
+const waveKeyOf = (run, stream) => (run ? (stream ? `${run}#${stream}` : run) : null);
+function ledgerText(file) {
+  try { return fs.readFileSync(file, "utf8"); } catch { return ""; }
+}
+function scopeLedger(run, stream) {
+  return stream && fs.existsSync(streamLedgerPath(run, stream)) ? streamLedgerPath(run, stream) : runLedgerPath(run);
+}
+function waveCap(config, run, stream) {
+  const m = run ? ledgerText(scopeLedger(run, stream)).match(/`maxParallel: (\d+)`/) : null;
+  return m ? Number(m[1]) : config.defaults?.maxParallelWorkers ?? 4;
+}
+function integrationBranchOf(run, stream) {
+  const m = ledgerText(scopeLedger(run, stream)).match(/\*\*Integration Branch:\*\* `([^`]+)`/);
+  return m ? m[1] : `swarm/${run}${stream && stream !== "integrate" ? `--${stream}` : ""}`;
+}
+const localInFlight = (list) => (list || []).filter((w) => !w.remote).length;
+
+// The Tasks row for a pick, ready to paste once the task is dispatched (fill <task> and <taskId>).
+function ledgerRow(pick) {
+  const env = pick.placement?.environment || "local";
+  return `- [ ] <task> | ${pick.tier}:${pick.depth} | ${pick.provider}:${pick.model} | place:${env} | slot:${pick.waveSlot} | taskId:<taskId> | branch@sha | loops:0 | pending`;
+}
+
+/**
+ * Pick a wave of workers (pick-worker is a wave of one). Placement:
+ *   - the run holds a t3-box-router lease and the caller didn't pin a machine (no --place, or box/auto):
+ *     each pick is booked with `box-router place`, so the router is the one placement authority;
+ *   - otherwise: the pinned --place (honoured as is, no second booking), or the even spread over the run's
+ *     registered boxes (chooseEnvironment), or no placement at all.
+ * Any failure rolls back router bookings and saves nothing.
+ */
+async function pickWave(config, health, specs, opts) {
+  const { avoidSet, excludeSet, readOnly = false, forceWave = false } = opts;
+  const run = currentRun();
+  const stream = run ? currentStream() : null;
+  const waveKey = waveKeyOf(run, stream);
+  let place = opts.place;
+  const lease = activeLease(router(), run);
+  const delegate = Boolean(lease) && (!place || place === "box" || place === "auto");
+  if (place === "auto") place = null;
+  const script = delegate ? routerScript(router(), SKILL_DIR) : null;
+  if (delegate && !script) {
+    return { ok: false, status: "router_unavailable", error: `Run ${run} holds a t3-box-router lease, but box-router.mjs wasn't found (box config scriptPath, or ../t3-box-router next to this skill).`, hint: "Place with the router yourself, then pin its label here with --place <label> (--place local for a local placement)." };
+  }
+  const booked = [];
+  const rollback = () => { for (const id of booked) routerRelease(script, id); };
+  const base = delegate ? integrationBranchOf(run, stream) : null;
+  const batchCounts = new Map();
+  const envBatch = new Map();
+  const picks = [];
+  for (const spec of specs) {
+    const parsed = parseSpec(spec, config.defaults?.workerDepth || "medium");
+    if (parsed.error) {
+      rollback();
+      return { ok: false, error: parsed.error };
+    }
+    const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, batchCounts, { place, envBatch, delegate });
+    if (!pick.ok) {
+      rollback();
+      return pick;
+    }
+    if (delegate) {
+      const placed = routerPlace(script, { run, provider: pick.provider, base, place: place === "box" ? "box" : null, readOnly });
+      if (!placed.ok) {
+        rollback();
+        const { ok: _ok, ...rest } = placed;
+        return {
+          ...rest,
+          ok: false,
+          status: placed.needsObservation ? "needs_observation" : "placement_failed",
+          error: `box-router couldn't place ${parsed.tier}:${parsed.depth} (${pick.provider}:${pick.model}): ${placed.error || "no placement"}`,
+          hint: placed.needsObservation
+            ? "Do what needsObservation asks (box-router observe), then pick again."
+            : "Nothing was booked. Place with the router on another machine or locally, and pin it here with --place <label>.",
+        };
+      }
+      booked.push(placed.placement.slot?.id);
+      const remote = placed.placement.remote === true || (placed.placement.label !== "local" && Boolean(placed.target?.environmentId));
+      if (remote) pick.target = { ...pick.target, environmentId: placed.target.environmentId, projectId: placed.target.projectId };
+      pick.placement = {
+        environment: placed.placement.label,
+        remote,
+        via: "t3-box-router",
+        ...(remote ? { environmentId: placed.target.environmentId, projectId: placed.target.projectId } : {}),
+        ...(placed.placement.slot ? { slot: placed.placement.slot } : {}),
+        ...(placed.placement.why ? { why: placed.placement.why } : {}),
+      };
+      if (placed.briefAddendum) pick.briefAddendum = placed.briefAddendum;
+      if (placed.notes?.length) pick.placement.notes = placed.notes;
+    }
+    if (readOnly) pick.readOnly = true;
+    pick.waveSlot = pick.placement?.slot?.id || crypto.randomBytes(4).toString("hex");
+    pick.ledgerRow = ledgerRow(pick);
+    picks.push(pick);
+  }
+
+  const cap = waveCap(config, run, stream);
+  const inFlight = waveKey ? localInFlight(health.activeWaves[waveKey]) : 0;
+  const adding = picks.filter((p) => !p.placement?.remote).length;
+  if (waveKey && !forceWave && inFlight + adding > cap) {
+    rollback();
+    const list = (health.activeWaves[waveKey] || []).filter((w) => !w.remote);
+    return {
+      ok: false,
+      status: "wave_cap",
+      error: `${inFlight} local worker(s) are still in flight for ${waveKey} and this asks for ${adding} more: over the wave cap of ${cap} (maxParallel).`,
+      inFlight: list,
+      hint: `Report each worker that has returned: report --run ${run}${stream ? ` --stream ${stream}` : ""} --slot <waveSlot> --model <provider:model> --outcome done|blocked|quota. Or pass --force-wave when the extra load is intended.`,
+    };
+  }
+  if (waveKey) {
+    const at = new Date().toISOString();
+    health.activeWaves[waveKey] = [
+      ...(health.activeWaves[waveKey] || []),
+      ...picks.map((p) => ({ id: p.waveSlot, at, model: `${p.provider}:${p.model}`, tier: `${p.tier}:${p.depth}`, environment: p.placement?.environment || "local", remote: Boolean(p.placement?.remote), ...(p.placement?.via ? { via: p.placement.via } : {}) })),
+    ];
+  }
+  const buckets = [...new Set(picks.flatMap((p) => p.eligibleBuckets || []))];
+  return {
+    ok: true,
+    picks,
+    ...(run ? { run } : {}),
+    ...(waveKey ? { wave: { key: waveKey, cap, localInFlight: inFlight + adding, ...(forceWave ? { forced: true } : {}) } } : {}),
+    ...(delegate ? { placedBy: "t3-box-router" } : {}),
+    ...singleBucketInfo(buckets, [...new Set(picks.map((p) => p.tier))].join("+")),
+  };
+}
+
+// --reset: a duration ("1h42m", "90") or an ISO time. { untilMs } (null when absent) or { error }.
+function parseReset(raw) {
+  if (raw === undefined) return { untilMs: null };
+  if (typeof raw !== "string") return { error: "--reset needs a duration (e.g. 1h42m) or an ISO time." };
+  const mins = parseDurationMinutes(raw);
+  if (Number.isFinite(mins) && mins >= 1) return { untilMs: Date.now() + Math.min(mins, MAX_COOLDOWN_MINUTES) * 60_000 };
+  const t = Date.parse(raw);
+  if (Number.isFinite(t) && t > Date.now()) return { untilMs: Math.min(t, Date.now() + MAX_COOLDOWN_MINUTES * 60_000) };
+  return { error: `Invalid --reset "${raw}". Use a duration (45m, 1h42m, 7d) or a future ISO time.` };
+}
+
+// A quota error on one model: cool down that model only (the narrowest key) until the reset, and remember
+// the error on its bucket so Lead picks steer away from that bucket for defaults.quotaSkipHours.
+function recordQuota(config, health, id, { untilMs = null, reason = "quota" } = {}) {
+  const colon = id.indexOf(":");
+  const entry = configuredEntries(config).find(({ entry: e }) => entryId(e) === id)?.entry || { provider: id.slice(0, colon), model: id.slice(colon + 1) };
+  const bucket = getBucket(config, entry);
+  const minutes = untilMs ? Math.ceil((untilMs - Date.now()) / 60_000) : config.defaults?.cooldownMinutes ?? 60;
+  const until = new Date(untilMs || Date.now() + minutes * 60_000).toISOString();
+  const at = new Date().toISOString();
+  health.cooldowns[id] = { until, minutes, reason, setAt: at };
+  health.recentQuotaErrors[bucket] = { at, model: id, reason, resetAt: until };
+  return { cooldownKey: id, bucket, resetAt: until };
+}
+
+// Drop a reported worker from its wave: by --slot, else the oldest in-flight pick of that model.
+function releaseWave(health, { run, stream, slot, model }) {
+  // Slot ids are unique, so --slot searches every wave (a workstream Lead may report with --run only).
+  const keys = slot ? Object.keys(health.activeWaves) : run ? [waveKeyOf(run, stream)] : [];
+  for (const key of keys) {
+    const list = health.activeWaves[key] || [];
+    const i = slot ? list.findIndex((w) => w.id === slot) : list.findIndex((w) => w.model === model);
+    if (i === -1) continue;
+    const [gone] = list.splice(i, 1);
+    if (list.length) health.activeWaves[key] = list;
+    else delete health.activeWaves[key];
+    return { waveKey: key, ...gone };
+  }
+  return null;
+}
+
+// report --outcome quota on the run's current Lead: when it failed within 5 minutes of dispatch it did no
+// real work, so pick the next Lead now (chooseLead returns its turn credit and records failoverFrom).
+// Later than that, only suggest the pick: the Coordinator re-dispatches with the failover note.
+async function leadAutoFailover(config, health, { runId, stream, id }) {
+  if (!runId) return null;
+  const pickKey = waveKeyOf(runId, stream);
+  const prior = health.leadPicks[pickKey];
+  if (!prior || prior.id !== id) return null;
+  const pickCmd = `pick-lead --run ${runId}${stream ? ` --stream ${stream}` : ""} --depth ${prior.depth || config.defaults?.leadDepth || "high"}`;
+  if (!(Date.now() - Date.parse(prior.at) < LEAD_AUTO_FAILOVER_MS)) {
+    return { automatic: false, failedLead: id, next: `${pickCmd} (records failoverFrom; re-dispatch with the failover note)` };
+  }
+  prior.failedReason = "quota";
+  const depth = prior.depth || config.defaults?.leadDepth || "high";
+  const picked = await pickLeadFor(config, health, { depth, runId, stream });
+  if (!picked.ok) return { automatic: true, failedLead: id, ok: false, status: "no_healthy_lead", skipped: picked.skipped };
+  const { chosen, failoverFrom, refunded } = picked.choice;
+  health.leadPicks[pickKey].depth = depth;
+  const { target, depthDropped } = buildTarget(config, chosen.lead, depth);
+  return {
+    automatic: true,
+    failedLead: id,
+    failoverFrom,
+    refunded: Boolean(refunded),
+    failoverReason: picked.failoverReason,
+    next: { provider: chosen.lead.provider, model: chosen.lead.model, bucket: chosen.bucket, source: chosen.source, depth, target, depthDropped },
+    hint: "Dispatch this Lead with lead-brief.md unchanged plus the failover note; `pick-lead --run` now returns it.",
+  };
+}
+
+// runs/ upkeep for `status`: run ledgers still RUNNING 24 h after their last write, and files that don't
+// belong to any run (every run file is <runId>.md or <runId>.<something>).
+function runsHygiene(now = Date.now()) {
+  const staleRuns = [];
+  const strayFiles = [];
+  let files = [];
+  try { files = fs.readdirSync(RUNS_DIR); } catch { return { staleRuns, strayFiles }; }
+  for (const f of files) {
+    const runId = f.split(".")[0];
+    if (!RUN_ID_RE.test(runId)) {
+      strayFiles.push(path.join(RUNS_DIR, f));
+      continue;
+    }
+    if (f !== `${runId}.md`) continue;
+    const full = path.join(RUNS_DIR, f);
+    let st;
+    try { st = fs.statSync(full); } catch { continue; }
+    if (now - st.mtimeMs > STALE_RUN_MS && readLedgerStatus(full) === "RUNNING") {
+      staleRuns.push({ runId, path: full, updatedAt: st.mtime.toISOString(), ageHours: Math.round((now - st.mtimeMs) / 3_600_000) });
+    }
+  }
+  return { staleRuns, strayFiles };
+}
+
+function git(args, opts = {}) {
+  try {
+    return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: opts.timeoutMs ?? 10_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }).trim();
+  } catch {
+    return null;
+  }
+}
+
+// After finish: what's left of the run in git. Local refs only (no network): swarm/<runId>* branches,
+// worktrees on them, and origin's remote-tracking branches for them.
+function cleanupHints(runId, baseBranch) {
+  const hints = [];
+  if (git(["rev-parse", "--git-dir"]) === null) return hints;
+  const pattern = `swarm/${runId}`;
+  const locals = (git(["for-each-ref", "--format=%(refname:short)", `refs/heads/${pattern}`, `refs/heads/${pattern}--*`]) || "").split("\n").filter(Boolean);
+  const remotes = (git(["for-each-ref", "--format=%(refname:short)", `refs/remotes/origin/${pattern}`, `refs/remotes/origin/${pattern}--*`]) || "").split("\n").filter(Boolean);
+  const worktrees = [];
+  let wt = null;
+  for (const line of (git(["worktree", "list", "--porcelain"]) || "").split("\n")) {
+    if (line.startsWith("worktree ")) wt = line.slice(9);
+    if (line.startsWith("branch refs/heads/") && wt && line.slice(18).startsWith(pattern)) worktrees.push({ path: wt, branch: line.slice(18) });
+  }
+  if (worktrees.length) hints.push(`Remove the run's worktrees once merged: ${worktrees.map((w) => `git worktree remove ${JSON.stringify(w.path)}`).join("; ")}.`);
+  if (locals.length) hints.push(`Delete the run's merged local branches: git branch -d ${locals.join(" ")}${baseBranch ? ` (check they're in ${baseBranch} first)` : ""}.`);
+  hints.push("Worker worktrees and branches the Lead merged can go too: `git worktree list`, then `git worktree remove <path>` and `git branch -d <branch>` for each merged one.");
+  if (remotes.length) hints.push(`origin still has ${remotes.map((r) => r.replace(/^origin\//, "")).join(", ")}: finish ${runId} --delete-remote-branch deletes them once merged (or git push origin --delete <branch>).`);
+  return hints;
+}
+
+// finish --delete-remote-branch: delete origin's swarm/<runId> (and its workstream branches) only when each
+// is already merged into the run's base branch. Reports what it skipped and why.
+function deleteRemoteBranches(runId, baseBranch) {
+  const deleted = [];
+  const skipped = [];
+  const listing = git(["ls-remote", "--heads", "origin", `swarm/${runId}`, `swarm/${runId}--*`], { timeoutMs: 20_000 });
+  if (listing === null) return { deleted, skipped: [{ branch: `swarm/${runId}`, reason: "couldn't reach origin (git ls-remote failed)" }] };
+  const heads = listing.split("\n").filter(Boolean).map((l) => { const [sha, ref] = l.split(/\s+/); return { sha, branch: ref.replace(/^refs\/heads\//, "") }; });
+  if (!heads.length) return { deleted, skipped: [{ branch: `swarm/${runId}`, reason: "not on origin (never pushed, or already deleted)" }] };
+  if (!baseBranch) return { deleted, skipped: heads.map((h) => ({ branch: h.branch, reason: "the ledger records no Git Base branch to check the merge against" })) };
+  git(["fetch", "--quiet", "origin", baseBranch, ...heads.map((h) => h.branch)], { timeoutMs: 60_000 });
+  const baseRef = git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${baseBranch}`]) ? `refs/remotes/origin/${baseBranch}` : baseBranch;
+  for (const h of heads) {
+    const merged = git(["merge-base", "--is-ancestor", h.sha, baseRef]) !== null;
+    if (!merged) {
+      skipped.push({ branch: h.branch, reason: `not merged into ${baseBranch}` });
+      continue;
+    }
+    if (git(["push", "--quiet", "origin", "--delete", h.branch], { timeoutMs: 60_000 }) === null) skipped.push({ branch: h.branch, reason: "git push --delete failed" });
+    else deleted.push(h.branch);
+  }
+  return { deleted, skipped };
 }
 
 // The worker brief, verbatim: every worker task starts with it, then the scoped part. Returned with each
@@ -1470,12 +1879,25 @@ Commands:
   status                                   Show leads, resolved buckets, cooldowns & recent runs
   init <slug> [--goal "..."] [--streams a,b]  Create the run ledger; --streams adds one Lead per workstream
                                            (a ledger + branch each, and a board the Leads coordinate on)
-  finish <run-id> [--force]                Archive a run (and its workstream ledgers/board) once Status: COMPLETE
-  pick-lead [--run id] [--stream s] [--depth high]
+  finish <run-id> [--force] [--delete-remote-branch]
+                                           Archive a run (and its workstream ledgers/board) once Status: COMPLETE;
+                                           returns cleanupHints; --delete-remote-branch deletes origin's
+                                           swarm/<run-id> branches that are merged into the base
+  pick-lead [--run id] [--stream s] [--depth high] [--failover-reason quota|<why> [--reset <dur|ISO>]]
                                            Pick the Lead (heavy pool as fallback); --run makes it stick to a run,
-                                           --stream to one workstream of it (prefers a model no other stream uses)
+                                           --stream to one workstream of it (prefers a model no other stream uses).
+                                           Buckets with a recent quota error are used only when nothing else is
+                                           healthy. --failover-reason replaces the run's current Lead (quota also
+                                           records the error and a cooldown until --reset)
   pick-worker <tier[:depth]> [--avoid b]   Pick one worker by quota weight (and, with boxes, where it runs)
   pick-workers <spec>... [--avoid b]       Pick a wave of workers in one call (spread over the run's boxes, if any)
+  report --model <provider:model> --outcome done|blocked|quota [--run id] [--stream s] [--slot waveSlot]
+         [--reset <dur|ISO>] [--reason "..."]
+                                           Record a delegate's outcome (health.outcomes + history.jsonl) and free
+                                           its wave slot. quota: cooldown on that model until --reset, a recent
+                                           quota error on its bucket, and, if it was the run's Lead dispatched
+                                           under 5 minutes ago, the next Lead pick (turn credit returned)
+  clear-outcomes [<provider:model>]        Reset outcome stats (and the weight decay they cause)
   post <run-id> --from <stream> [--to s|all] [--kind k] [--paths "a,b"] "text"
                                            Post to the run's board: claim|release|contract|ack|ask|answer|note|done.
                                            A claim overlapping another stream's claim is refused until they agree.
@@ -1499,13 +1921,16 @@ Options:
   --config <path>    Override config path (default: ~/.t3/swarm/config.json)
   --avoid <b1,b2>    Scale these buckets by weights.leadBucketMultiplier (default 0.5)
   --exclude <k1,k2>  Skip these for this pick (same key forms as cooldowns, e.g. claudeAgent:claude-fable-5-2)
-  --force-wave       Bypass maxParallelWorkers cap on pick-workers
+  --force-wave       Bypass the wave cap (the ledger's maxParallel, counted across calls until each pick is reported)
+  --read-only        pick-worker(s): a review/research task (forwarded to box-router place when it supports it)
   --reason "..."     Optional note when setting a cooldown
   --force            finish: archive even if the ledger Status is not COMPLETE
   --run <run-id>     pick-lead: reuse this run's Lead while healthy; otherwise fail over and record it
   --stream <name>    pick-lead: the workstream this Lead owns (or "integrate" for the final merge pass,
                      refused until every workstream is COMPLETE and the board is settled; --force skips that)
-  --place <where>    pick-worker(s): "local" (this machine), "box" (any of the run's boxes) or a box label
+  --place <where>    pick-worker(s): "local" (this machine), "box" (any of the run's boxes) or a box label.
+                     When the run holds a t3-box-router lease, a pick without --place (or with box/auto) is
+                     booked through \`box-router place\`; a specific label is honoured as already placed.
 
 Boxes: the swarm doesn't start, stop or configure them. The Coordinator gets a run's boxes from the user's own
 box skill, asks T3 what each can run (orchestrator_capabilities, t3_project_list), and registers them:
@@ -1521,8 +1946,12 @@ return the command that starts the live view (scripts/swarm-viz.mjs) for the run
 Weights (config "weights"): buckets {bucket: n} sets each quota bucket's share of work (default 1; 0 =
 only when nothing else is available); a per-entry "weight" overrides one model in one tier.
 leadSelection "priority" (default) | "weighted"; leadBucketMultiplier (default 0.5); maxSessionsPerBucket.
-Status updates (config "statusUpdates"): optional { enabled: true, intervalMinutes: 15 } schedules T3
+A worker reported blocked twice in a row (or blocked on 30%+ of 3+ tasks) has its weight decayed (x0.5 per
+streak step up to x0.125, x0.25 for the rate; floor x0.1) until a done resets the streak.
+Status updates (config "statusUpdates"): optional { enabled: true, intervalMinutes: 30 } schedules T3
 interval progress updates during Mode 2 runs (off by default).
+Picks report singleBucket: true when every eligible candidate bills to one quota bucket: Mode 2 can't spread
+load then; prefer Mode 1 or solo.
 `);
     return;
   }
@@ -1540,6 +1969,7 @@ interval progress updates during Mode 2 runs (off by default).
       return;
     }
     const loaded = loadConfig(flags.config);
+    if (loaded.ok) activeConfig = loaded.config;
     const warnings = [];
     let untilMs;
     let minutes;
@@ -1586,6 +2016,9 @@ interval progress updates during Mode 2 runs (off by default).
     const affects = envMatches.length ? envMatches : loaded.ok ? entriesMatchingKey(loaded.config, key) : [];
     if (loaded.ok && affects.length === 0) {
       warnings.push(`"${key}" matches no configured lead or worker; cooldown saved anyway.`);
+    }
+    if (key.startsWith("env:") && activeLease(router(), currentRun())) {
+      warnings.push(`This run's boxes are routed by t3-box-router: also record it there (done --slot <id> --outcome unreachable, or report ${key.slice(4)} unreachable), or the router keeps placing work on ${key.slice(4)}.`);
     }
     const res = await withHealth(async (health) => {
       health.cooldowns[key] = {
@@ -1637,9 +2070,15 @@ interval progress updates during Mode 2 runs (off by default).
       const existed = key === "all" || Object.prototype.hasOwnProperty.call(health.cooldowns, key);
       if (key === "all") health.cooldowns = {};
       else delete health.cooldowns[key];
+      // One cooldown store for boxes: the router's own cooldown still holds the machine until cleared there.
+      const label = key.startsWith("env:") ? key.slice(4) : null;
+      const routerUntil = label ? routerCooldown(router(), label) : null;
       return {
         save: true,
-        payload: { ok: true, cleared: key, existed, activeCooldowns: health.cooldowns },
+        payload: {
+          ok: true, cleared: key, existed, activeCooldowns: health.cooldowns,
+          ...(routerUntil ? { routerCooldown: { label, until: routerUntil }, warnings: [`t3-box-router still cools ${label} down until ${routerUntil}; picks skip it until you clear it there too (box-router clear-cooldown ${label}).`] } : {}),
+        },
       };
     });
     out(res, res.ok ? 0 : 1);
@@ -1818,9 +2257,11 @@ interval progress updates during Mode 2 runs (off by default).
       );
       return;
     }
-    const viewerStopped = stopViewer(path.basename(fileName, ".md"));
+    const runIdOf = path.basename(fileName, ".md");
+    const baseBranch = fs.readFileSync(src, "utf8").match(/\*\*Git Base:\*\* `([^`@]+)@/)?.[1] || null;
+    const viewerStopped = stopViewer(runIdOf);
     // The run's boxes, so the Coordinator lets them go through the box skill that brought them up.
-    const runBoxes = readLease(path.basename(fileName, ".md"))?.machines || [];
+    const runBoxes = readLease(runIdOf)?.machines || [];
     ensureDir(ARCHIVE_DIR);
     const dest = path.join(ARCHIVE_DIR, path.basename(fileName));
     fs.renameSync(src, dest);
@@ -1834,9 +2275,25 @@ interval progress updates during Mode 2 runs (off by default).
         fs.renameSync(path.join(RUNS_DIR, f), to);
         return to;
       });
+    // Forget the run's in-flight waves and Lead picks, and env credits no live run's boxes use any more.
+    const finishCfg = loadConfig(flags.config);
+    if (finishCfg.ok) activeConfig = finishCfg.config;
+    const tidy = await withHealth((health) => {
+      const forgotten = [];
+      for (const k of Object.keys(health.activeWaves)) if (k === runIdOf || k.startsWith(`${runIdOf}#`)) { delete health.activeWaves[k]; forgotten.push(`activeWaves.${k}`); }
+      for (const k of Object.keys(health.leadPicks)) if (k === runIdOf || k.startsWith(`${runIdOf}#`)) { delete health.leadPicks[k]; forgotten.push(`leadPicks.${k}`); }
+      const pruned = pruneEnvCredits(health);
+      return { save: true, payload: { ok: true, forgotten, prunedEnvCredits: pruned } };
+    });
+    const hints = cleanupHints(runIdOf, baseBranch);
+    const remoteBranches = flags["delete-remote-branch"] ? deleteRemoteBranches(runIdOf, baseBranch) : null;
     out({
       ok: true,
       archivedTo: dest,
+      ...(hints.length ? { cleanupHints: hints } : {}),
+      ...(remoteBranches ? { remoteBranches } : {}),
+      ...(tidy.ok && tidy.prunedEnvCredits.length ? { prunedEnvCredits: tidy.prunedEnvCredits } : {}),
+      ...(tidy.ok && tidy.forgotten.length ? { forgotten: tidy.forgotten } : {}),
       ...(companions.length ? { companions } : {}),
       ...(streamStatuses.length ? { streams: streamStatuses } : {}),
       ...(viewerStopped !== null ? { viewerStopped } : {}),
@@ -1869,6 +2326,7 @@ interval progress updates during Mode 2 runs (off by default).
   }
 
   const { config, configPath, configSource, projectOverridePath } = loaded;
+  activeConfig = config;
 
   // A run's boxes: `register` records the list the Coordinator got from the box skill and T3 (it replaces the
   // run's list; [] clears it), `show` prints it. Starting and stopping boxes is the box skill's job.
@@ -1923,12 +2381,23 @@ interval progress updates during Mode 2 runs (off by default).
     }
     const healthRes = await withHealth((health) => ({
       save: false,
-      payload: { ok: true, activeCooldowns: health.cooldowns },
+      payload: {
+        ok: true,
+        activeCooldowns: health.cooldowns,
+        outcomeDecay: decayTable(health.outcomes),
+        recentQuotaErrors: health.recentQuotaErrors,
+        activeWaves: Object.fromEntries(Object.entries(health.activeWaves).map(([k, v]) => [k, { localInFlight: localInFlight(v), total: v.length }])),
+      },
     }));
     if (!healthRes.ok) {
       out(healthRes, 1);
       return;
     }
+    // A broken hooks.mjs fails open (picks go on), so say so loudly here.
+    const hooksPresent = fs.existsSync(HOOKS_PATH);
+    if (hooksPresent) await loadHooks();
+    if (hookError) warnings.push(`hooks.mjs is present but failed to load (${hookError.message}): checkQuota is NOT running, so the hook can't keep picks off exhausted quotas.`);
+    else if (hooksPresent && typeof cachedHooks?.checkQuota !== "function") warnings.push("hooks.mjs loaded but exports no checkQuota function; it has no effect.");
 
     const resolvedLeads = (config.leads || []).map((l, i) => ({
       priority: i + 1,
@@ -1966,7 +2435,12 @@ interval progress updates during Mode 2 runs (off by default).
         referencesDir: REFERENCES_DIR,
         swarmHome: SWARM_HOME,
         writable,
-        hooksLoaded: fs.existsSync(HOOKS_PATH),
+        hooksLoaded: hooksPresent && !hookError,
+        ...(hookError ? { hookError } : {}),
+        quotaSkipHours: quotaSkipHours(config),
+        outcomeDecay: healthRes.outcomeDecay,
+        recentQuotaErrors: healthRes.recentQuotaErrors,
+        activeWaves: healthRes.activeWaves,
         selection,
         statusUpdates: resolveStatusUpdates(config),
         viewer: resolveViewer(config),
@@ -2027,6 +2501,7 @@ interval progress updates during Mode 2 runs (off by default).
         });
     }
 
+    const hygiene = runsHygiene();
     out({
       ok: true,
       configPath,
@@ -2034,6 +2509,9 @@ interval progress updates during Mode 2 runs (off by default).
       ...(projectOverridePath ? { projectOverridePath } : {}),
       scriptPath: SCRIPT_PATH,
       referencesDir: REFERENCES_DIR,
+      ...(hygiene.staleRuns.length ? { staleRuns: hygiene.staleRuns } : {}),
+      ...(hygiene.strayFiles.length ? { strayFiles: hygiene.strayFiles } : {}),
+      ...(hygiene.staleRuns.length || hygiene.strayFiles.length ? { hygieneHint: "staleRuns: RUNNING for over 24 h with no ledger write; resume the run or archive it (finish <runId> --force). strayFiles don't belong to any run: move them out of runs/." } : {}),
       leads: healthRes.leads,
       activeCooldowns: healthRes.activeCooldowns,
       credits: healthRes.credits,
@@ -2247,7 +2725,28 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
           };
         }
       }
-      const { healthy, skipped } = await rankLeads(config, health, depth, excludeSet);
+      // --failover-reason: the Coordinator is replacing the run's current Lead. quota records the error
+      // (cooldown + recent quota error on its bucket); anything else just leaves that Lead out of this pick.
+      const failoverReason = typeof flags["failover-reason"] === "string" ? flags["failover-reason"] : null;
+      const pickKey = runId && stream ? `${runId}#${stream}` : runId;
+      const priorPick = pickKey ? health.leadPicks[pickKey] : null;
+      const failoverNotes = [];
+      let quotaRecord = null;
+      if (failoverReason) {
+        if (!priorPick) {
+          failoverNotes.push(`--failover-reason ${failoverReason}: ${pickKey || "this pick"} has no current Lead to replace; picked fresh.`);
+        } else if (failoverReason === "quota") {
+          const reset = parseReset(flags.reset);
+          if (reset.error) return { save: false, payload: { ok: false, error: reset.error } };
+          quotaRecord = recordQuota(config, health, priorPick.id, { untilMs: reset.untilMs, reason: typeof flags.reason === "string" ? flags.reason : "lead quota" });
+          priorPick.failedReason = "quota";
+        } else {
+          excludeSet.add(priorPick.id);
+          priorPick.failedReason = failoverReason;
+        }
+      }
+      const picked = await pickLeadFor(config, health, { depth, excludeSet, runId, stream });
+      const { healthy, skipped } = picked;
 
       if (healthy.length === 0) {
         return {
@@ -2261,11 +2760,13 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
             skipped,
             activeCooldowns: health.cooldowns,
           },
+          ...(quotaRecord ? { save: true } : {}),
         };
       }
 
-      const choice = chooseLead(config, health, healthy, runId, stream);
+      const choice = picked.choice;
       const chosen = choice.chosen;
+      if (pickKey && !choice.sticky) health.leadPicks[pickKey].depth = depth;
       // Leads always stay on this machine: one router and one health.json route every quota.
       const next = healthy.find((h) => h !== chosen);
       const nextFallback = next
@@ -2278,10 +2779,22 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
         ? Object.fromEntries(Object.entries(health.leadPicks).filter(([k]) => k.startsWith(`${runId}#`) && k !== `${runId}#${stream}`).map(([k, v]) => [k.slice(runId.length + 1), v.id]))
         : null;
 
+      // Mode 2 only pays off when the Lead and its workers can spread over more than one quota bucket.
+      const workerCands = [];
+      for (const tier of VALID_TIERS) {
+        const { eligible } = await eligibleWorkers(config, health, tier, config.defaults?.workerDepth || "medium", new Set(), {});
+        workerCands.push(...weighEligible(config, health, eligible, new Set()));
+      }
+      const leadCands = healthy.map((h) => ({ bucket: h.bucket, base: h.weight > 0 ? Math.max(1, h.weight) : 0 }));
+      const collapse = singleBucketInfo(effectiveBuckets([...leadCands, ...workerCands]), "Lead and worker");
+
       return {
-        save: choice.changed,
-        payload: {
+        save: choice.changed || Boolean(quotaRecord) || Boolean(failoverReason),
+        payload: withHookWarnings({
           ok: true,
+          ...collapse,
+          ...(quotaRecord ? { quotaRecorded: quotaRecord } : {}),
+          ...(failoverNotes.length ? { notes: failoverNotes } : {}),
           ...(stream ? { stream, statePath: stream === "integrate" ? runLedgerPath(runId) : streamLedgerPath(runId, stream), boardPath: boardFilePath(runId) } : {}),
           ...(others && Object.keys(others).length ? { otherStreamLeads: others } : {}),
           ...(choice.sharedWith ? { sharedWith: choice.sharedWith, note: `No free lead; sharing a model with workstream "${choice.sharedWith}".` } : {}),
@@ -2290,7 +2803,8 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
           selection: weightsCfg(config).leadSelection === "weighted" ? "weighted" : "priority",
           weight: chosen.weight,
           ...(runId ? { runId, sticky: choice.sticky } : {}),
-          ...(choice.failoverFrom ? { failoverFrom: choice.failoverFrom, refunded: choice.refunded } : {}),
+          ...(choice.failoverFrom ? { failoverFrom: choice.failoverFrom, refunded: choice.refunded, failoverReason: picked.failoverReason } : {}),
+          ...(picked.recentQuotaOnBucket ? { recentQuotaOnBucket: picked.recentQuotaOnBucket } : {}),
           ...(chosen.source === "heavy-fallback"
             ? { note: "Every configured lead is unavailable; using the heavy worker pool as Lead." }
             : {}),
@@ -2306,94 +2820,90 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
           scriptPath: SCRIPT_PATH,
           leadBriefPath: path.join(REFERENCES_DIR, "lead-brief.md"),
           workerBriefPath: path.join(REFERENCES_DIR, "worker-brief.md"),
-        },
+        }),
       };
     });
     out(res, res.ok ? 0 : 1);
     return;
   }
 
-  if (cmd === "pick-worker") {
-    const specArg = positional[1] || "balanced";
-    const parsed = parseSpec(specArg, config.defaults?.workerDepth || "medium");
-    if (parsed.error) {
-      out({ ok: false, error: parsed.error }, 1);
+  if (cmd === "report") {
+    const id = typeof flags.model === "string" ? flags.model.trim() : "";
+    const outcome = typeof flags.outcome === "string" ? flags.outcome.trim().toLowerCase() : "";
+    if (!id.includes(":") || !OUTCOMES.includes(outcome)) {
+      out({ ok: false, error: `Usage: swarm.mjs report --model <provider:model> --outcome ${OUTCOMES.join("|")} [--run <runId>] [--stream <name>] [--slot <waveSlot>] [--reset <duration|ISO>] [--reason "..."]` }, 1);
       return;
     }
-
-    const avoidSet = parseCsvSet(flags.avoid);
-    const excludeSet = parseCsvSet(flags.exclude);
+    const reset = parseReset(flags.reset);
+    if (reset.error) {
+      out({ ok: false, error: reset.error }, 1);
+      return;
+    }
+    const runId = currentRun();
+    const stream = runId ? currentStream() : null;
+    const slot = typeof flags.slot === "string" ? flags.slot : null;
+    const reason = typeof flags.reason === "string" ? flags.reason : null;
+    const known = configuredEntries(config).some(({ entry }) => entryId(entry) === id);
     const res = await withHealth(async (health) => {
-      const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, null, {
-        place: typeof flags.place === "string" ? flags.place : null,
-      });
-      return {
-        save: pick.ok,
-        payload: {
-          ...pick,
-          configSource,
-          workerBriefPath: path.join(REFERENCES_DIR, "worker-brief.md"),
-          ...(pick.ok ? { workerBrief: readWorkerBrief() } : {}),
-        },
-      };
-    });
-    out(res, res.ok ? 0 : 1);
-    return;
-  }
-
-  if (cmd === "pick-workers") {
-    const specs = positional.slice(1);
-    if (specs.length === 0) {
-      out(
-        {
-          ok: false,
-          error: "Usage: swarm.mjs pick-workers <tier[:depth]> [tier[:depth]...] [--avoid bucket]",
-        },
-        1
-      );
-      return;
-    }
-
-    const maxParallel = config.defaults?.maxParallelWorkers ?? 4;
-    if (!flags["force-wave"] && specs.length > maxParallel) {
-      out(
-        {
-          ok: false,
-          error: `Requested ${specs.length} parallel workers, exceeding maxParallelWorkers (${maxParallel}). Split into smaller waves or pass --force-wave.`,
-        },
-        1
-      );
-      return;
-    }
-
-    const avoidSet = parseCsvSet(flags.avoid);
-    const excludeSet = parseCsvSet(flags.exclude);
-
-    const res = await withHealth(async (health) => {
-      const batchCounts = new Map();
-      const envBatch = new Map(); // spread one wave across machines
-      const picks = [];
-      for (const spec of specs) {
-        const parsed = parseSpec(spec, config.defaults?.workerDepth || "medium");
-        if (parsed.error) return { save: false, payload: { ok: false, error: parsed.error } };
-        const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, batchCounts, {
-          place: typeof flags.place === "string" ? flags.place : null,
-          envBatch,
-        });
-        if (!pick.ok) return { save: false, payload: pick };
-        picks.push(pick);
+      const at = new Date().toISOString();
+      health.outcomes[id] = applyOutcome(health.outcomes[id], outcome, at);
+      const released = releaseWave(health, { run: runId, stream, slot, model: id });
+      const payload = { ok: true, model: id, outcome, stats: health.outcomes[id] };
+      const decay = decayFactor(health.outcomes[id]);
+      if (decay.factor < 1) payload.outcomeDecay = decay;
+      if (released) payload.waveReleased = released;
+      if (released?.via === "t3-box-router") payload.next = `Release the router booking too: box-router done --slot ${released.id} --outcome ok|failed|unreachable`;
+      if (!known) payload.warnings = [`${id} is not a configured lead or worker; recorded anyway.`];
+      if (outcome === "quota") {
+        payload.quotaRecorded = recordQuota(config, health, id, { untilMs: reset.untilMs, reason: reason || "quota" });
+        const failover = await leadAutoFailover(config, health, { runId, stream, id });
+        if (failover) payload.leadFailover = failover;
       }
-      return {
-        save: true,
-        payload: {
-          ok: true,
-          count: picks.length,
-          configSource,
-          picks,
-          workerBriefPath: path.join(REFERENCES_DIR, "worker-brief.md"),
-          workerBrief: readWorkerBrief(),
-        },
-      };
+      appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), ...(reason ? { reason } : {}), ...(payload.quotaRecorded ? { resetAt: payload.quotaRecorded.resetAt } : {}) });
+      return { save: true, payload: withHookWarnings(payload) };
+    });
+    out(res, res.ok ? 0 : 1);
+    return;
+  }
+
+  if (cmd === "clear-outcomes") {
+    const id = positional[1] || null;
+    const res = await withHealth((health) => {
+      const cleared = id ? (Object.prototype.hasOwnProperty.call(health.outcomes, id) ? [id] : []) : Object.keys(health.outcomes);
+      for (const k of cleared) delete health.outcomes[k];
+      return { save: true, payload: { ok: true, cleared, remaining: Object.keys(health.outcomes) } };
+    });
+    out(res, res.ok ? 0 : 1);
+    return;
+  }
+
+  if (cmd === "pick-worker" || cmd === "pick-workers") {
+    const specs = cmd === "pick-worker" ? [positional[1] || "balanced"] : positional.slice(1);
+    if (specs.length === 0) {
+      out({ ok: false, error: "Usage: swarm.mjs pick-workers <tier[:depth]> [tier[:depth]...] [--avoid bucket] [--place local|box|<label>] [--read-only] [--force-wave]" }, 1);
+      return;
+    }
+    const maxParallel = config.defaults?.maxParallelWorkers ?? 4;
+    if (cmd === "pick-workers" && !flags["force-wave"] && specs.length > maxParallel && !currentRun()) {
+      out({ ok: false, error: `Requested ${specs.length} parallel workers, exceeding maxParallelWorkers (${maxParallel}). Split into smaller waves or pass --force-wave.` }, 1);
+      return;
+    }
+    const res = await withHealth(async (health) => {
+      const wave = await pickWave(config, health, specs, {
+        avoidSet: parseCsvSet(flags.avoid),
+        excludeSet: parseCsvSet(flags.exclude),
+        place: typeof flags.place === "string" ? flags.place : null,
+        readOnly: flags["read-only"] === true,
+        forceWave: flags["force-wave"] === true,
+      });
+      if (!wave.ok) return { save: false, payload: withHookWarnings({ ...wave, configSource }) };
+      const brief = { workerBriefPath: path.join(REFERENCES_DIR, "worker-brief.md"), workerBrief: readWorkerBrief() };
+      const { picks, ...waveInfo } = wave;
+      if (cmd === "pick-worker") {
+        const { ok: _ok, ...waveRest } = waveInfo;
+        return { save: true, payload: withHookWarnings({ ...picks[0], ...waveRest, ...singleBucketInfo(picks[0].eligibleBuckets || [], picks[0].tier), configSource, ...brief }) };
+      }
+      return { save: true, payload: withHookWarnings({ ...waveInfo, count: picks.length, configSource, picks, ...brief }) };
     });
     out(res, res.ok ? 0 : 1);
     return;
