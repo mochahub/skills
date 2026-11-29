@@ -17,6 +17,8 @@ Install specific skills globally with `--skill`:
 npx skills@latest add mochahub/skills --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
 ```
 
+When developing locally across multiple harnesses (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.agents/skills`), symlink each skill to this repo's `skills/<name>` directory instead of copying so updates land everywhere without drift.
+
 See each skill's documentation for harness-specific flags and setup steps.
 
 ## Skills

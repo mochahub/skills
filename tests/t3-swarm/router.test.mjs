@@ -102,7 +102,7 @@ test('a wave the router can\'t fully place books nothing (earlier slots are roll
   assert.equal(f.readHealth().activeWaves?.[run], undefined);
 });
 
-test('--read-only is forwarded to box-router, falling back with a note while the router lacks it', (t) => {
+test('--read-only is forwarded to box-router and returns a detached no-push handoff', (t) => {
   const f = fixture(t);
   setupRouter(f);
   const run = initRun(f);
@@ -110,7 +110,8 @@ test('--read-only is forwarded to box-router, falling back with a note while the
   const pick = f.swOk('pick-worker', 'heavy:high', '--run', run, '--read-only', '--exclude', NOT_ON_BOX);
   assert.equal(pick.readOnly, true);
   assert.equal(pick.placedBy, 't3-box-router');
-  assert.ok(pick.placement.notes.some((n) => /--read-only/.test(n)));
+  assert.match(pick.briefAddendum, /--detach/);
+  assert.doesNotMatch(pick.briefAddendum, /push your branch/i);
 });
 
 test('needsObservation from box-router is surfaced instead of falling back to the even spread', (t) => {
