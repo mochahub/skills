@@ -9,7 +9,8 @@
     "maxParallelWorkers": 4,
     "antiCannibalization": true,
     "worktreeForParallelEdits": true,
-    "leadFallbackToHeavy": true
+    "leadFallbackToHeavy": true,
+    "quotaSkipHours": 4
   },
   "weights": {
     "buckets": {
@@ -23,7 +24,7 @@
   },
   "statusUpdates": {
     "enabled": false,
-    "intervalMinutes": 15
+    "intervalMinutes": 30
   },
   "bucketAliases": {
     "openai-codex": "codex"

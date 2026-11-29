@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture } from './helpers.mjs';
+
+const count = (picks) => picks.reduce((m, p) => ({ ...m, [p.model]: (m[p.model] || 0) + 1 }), {});
+const wave = (n, spec = 'balanced') => Array.from({ length: n }, () => spec);
+
+test('SWRR gives each bucket work in proportion to its weight over one period', (t) => {
+  const f = fixture(t);
+  // balanced: claudeAgent 10, codex 5, antigravity 1, cline-pass 0.5 -> period of 33 picks
+  const res = f.swOk('pick-workers', ...wave(33), '--force-wave');
+  assert.deepEqual(count(res.picks), {
+    'claude-sonnet-5-5': 20,
+    'gpt-6.1-terra': 10,
+    'gemini-4-argon': 2,
+    'cline-pass/glm-5.3': 1,
+  });
+  // credits persist across calls: the next call continues the same rotation
+  const next = f.swOk('pick-workers', ...wave(33), '--force-wave');
+  assert.equal(count(next.picks)['claude-sonnet-5-5'], 20);
+});
+
+test('--avoid scales the avoided bucket by leadBucketMultiplier instead of excluding it', (t) => {
+  const f = fixture(t);
+  // claudeAgent 10 x 0.5 = 5: shares become 5/5/1/0.5 -> period of 23 picks
+  const res = f.swOk('pick-workers', ...wave(23), '--force-wave', '--avoid', 'claudeAgent');
+  assert.deepEqual(count(res.picks), {
+    'claude-sonnet-5-5': 10,
+    'gpt-6.1-terra': 10,
+    'gemini-4-argon': 2,
+    'cline-pass/glm-5.3': 1,
+  });
+  const sonnet = res.picks.find((p) => p.model === 'claude-sonnet-5-5');
+  assert.equal(sonnet.onAvoidedBucket, true);
+  assert.equal(sonnet.weight, 5);
+});
+
+test('maxDepth caps keep a model out of deeper picks', (t) => {
+  const f = fixture(t);
+  const medium = f.swOk('pick-worker', 'balanced:medium');
+  assert.ok(medium.candidates.some((c) => c.model === 'cline-pass/glm-5.3'));
+  const high = f.swOk('pick-worker', 'balanced:high');
+  assert.ok(!high.candidates.some((c) => c.model === 'cline-pass/glm-5.3'));
+  assert.equal(high.target.options.effort ?? high.target.options.reasoningEffort ?? high.target.options.thought_level, 'high');
+});
+
+test('cooldown keys match provider:model, bare model, bucket and quoted globs', (t) => {
+  const f = fixture(t);
+  const glob = f.swOk('cooldown', 'claudeAgent:claude-*', '1h');
+  assert.deepEqual(glob.affects.map((a) => a.model).sort(), ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5']);
+  const bare = f.swOk('cooldown', 'gpt-6.1-terra', '30m');
+  assert.deepEqual(bare.affects.map((a) => a.model), ['gpt-6.1-terra']);
+  const pick = f.swOk('pick-worker', 'balanced');
+  assert.ok(!pick.candidates.some((c) => c.model === 'claude-sonnet-5-5' || c.model === 'gpt-6.1-terra'));
+  const bucket = f.swOk('cooldown', 'cline-pass', '2h');
+  assert.deepEqual(bucket.affects.map((a) => a.model), ['cline-pass/glm-5.3']);
+  assert.equal(f.swOk('pick-worker', 'balanced').model, 'gemini-4-argon');
+  f.swOk('clear-cooldown', 'all');
+  assert.equal(f.swOk('pick-worker', 'balanced').candidates.length, 4);
+});
+
+test('--exclude takes the same key forms as cooldowns', (t) => {
+  const f = fixture(t);
+  const pick = f.swOk('pick-worker', 'balanced', '--exclude', 'claudeAgent,codex:gpt-6.1-terra');
+  assert.deepEqual(pick.candidates.map((c) => c.model).sort(), ['cline-pass/glm-5.3', 'gemini-4-argon']);
+});
+
+test('singleBucket flags a router collapsed onto one real quota bucket', (t) => {
+  const f = fixture(t);
+  const healthy = f.swOk('pick-worker', 'balanced');
+  assert.equal(healthy.singleBucket, undefined);
+  assert.equal(f.swOk('pick-lead').singleBucket, undefined);
+
+  f.swOk('cooldown', 'codex', '1h');
+  f.swOk('cooldown', 'antigravity', '1h');
+  // claudeAgent (10) plus cline-pass (0.5): the tiny bucket doesn't count as a second real bucket
+  const worker = f.swOk('pick-worker', 'balanced');
+  assert.equal(worker.singleBucket, true);
+  assert.match(worker.singleBucketWarning, /claudeAgent/);
+  assert.match(worker.singleBucketWarning, /--avoid is a no-op/);
+  assert.match(worker.singleBucketWarning, /Mode 1 or solo/);
+
+  const workers = f.swOk('pick-workers', 'balanced', 'fast');
+  assert.equal(workers.singleBucket, true);
+  assert.ok(workers.picks.every((p) => p.singleBucket === true));
+
+  const lead = f.swOk('pick-lead');
+  assert.equal(lead.bucket, 'claudeAgent');
+  assert.equal(lead.singleBucket, true);
+  assert.match(lead.singleBucketWarning, /Lead and worker/);
+});
+
+test('singleBucket stays off while a second bucket of weight >= 1 is eligible', (t) => {
+  const f = fixture(t);
+  f.swOk('cooldown', 'codex', '1h');
+  const pick = f.swOk('pick-worker', 'balanced'); // claudeAgent 10 + antigravity 1 + cline-pass 0.5
+  assert.equal(pick.singleBucket, undefined);
+  assert.deepEqual(pick.eligibleBuckets.sort(), ['antigravity', 'claudeAgent']);
+});
