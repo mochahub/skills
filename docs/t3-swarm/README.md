@@ -33,16 +33,16 @@ Swarms fail when they wrap a 2-minute bug fix in 15 minutes of planning bureaucr
 
 ```bash
 # Example: Use Antigravity as your Coordinator (e.g. Gemini 4 Neon)
-npx skills@latest add mochahub/skills --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
+npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
 
 # Example: Use Claude Code as your Coordinator
-npx skills@latest add mochahub/skills --skill t3-swarm --skill t3-swarm-setup -g -a claude-code --copy
+npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a claude-code --copy
 
 # Example: Use Codex as your Coordinator
-npx skills@latest add mochahub/skills --skill t3-swarm --skill t3-swarm-setup -g -a codex
+npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a codex
 
 # Example: Use OMP / Pi as your Coordinator
-npx skills@latest add mochahub/skills --skill t3-swarm --skill t3-swarm-setup -g -a pi
+npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a pi
 ```
 
 This installs both swarm skills from the repository:

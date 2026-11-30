@@ -1,20 +1,20 @@
-# mochahub/skills
+# zahin-mohammad/skills
 
-A collection of reusable [Agent Skills](https://agentskills.io) by [MochaHub](https://github.com/mochahub), installable individually with [`npx skills`](https://skills.sh).
+A collection of reusable [Agent Skills](https://agentskills.io) by [Zahin Mohammad](https://github.com/zahin-mohammad), installable individually with [`npx skills`](https://skills.sh).
 
 ## Installation
 
 Browse available skills in this repository:
 
 ```bash
-npx skills@latest add mochahub/skills --list
+npx skills@latest add zahin-mohammad/skills --list
 ```
 
 Install specific skills globally with `--skill`:
 
 ```bash
 # Example: install t3-swarm on your chosen Coordinator harness
-npx skills@latest add mochahub/skills --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
+npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
 ```
 
 When developing locally across multiple harnesses (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.agents/skills`), symlink each skill to this repo's `skills/<name>` directory instead of copying so updates land everywhere without drift.

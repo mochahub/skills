@@ -1,4 +1,4 @@
-# AGENTS.md — mochahub/skills
+# AGENTS.md — zahin-mohammad/skills
 
 Runtime: Node.js 18+ (built-in `node:test`, zero npm dependencies).
 

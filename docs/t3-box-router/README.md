@@ -33,7 +33,7 @@ rationale and evidence: [SPEC.md](SPEC.md) (historical; the references below des
 > delegated children to ignore it, and tells swarm Leads to follow only their policy line.
 
 ```bash
-npx skills@latest add mochahub/skills --skill t3-box-router -g -a claude-code --copy
+npx skills@latest add zahin-mohammad/skills --skill t3-box-router -g -a claude-code --copy
 ```
 
 Install it next to `t3-swarm` if you use the swarm. One router home per Coordinator machine: slots only count work

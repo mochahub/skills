@@ -1249,7 +1249,7 @@ setup procedure in `references/setup.md`, loaded on demand by either a standalon
 3. Run `doctor` and your first real placement. Resolve observations or
    try a local route. Return any unused test slot with `done`.
 
-## 9. Packaging in mochahub/skills
+## 9. Packaging in zahin-mohammad/skills
 
 ```text
 skills/t3-box-router/
@@ -1275,7 +1275,7 @@ Keep the skill lean and put the longer guide and evidence in `docs/`. Add one ro
 README. Follow the existing install form.
 
 ```text
-npx skills@latest add mochahub/skills --skill t3-box-router -g -a <agent> [--copy]
+npx skills@latest add zahin-mohammad/skills --skill t3-box-router -g -a <agent> [--copy]
 ```
 
 Use `node --test` without dependencies. Keep the placement decision function pure and test it with explicit inputs
