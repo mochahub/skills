@@ -103,6 +103,7 @@ function setup({ machines, defaults = {}, links = {}, linksAfter = null }) {
     HOME: dirs.user,
     T3_BOXES_HOME: dirs.home,
     T3_SWARM_HOME: dirs.swarm,
+    T3_SWARM_USAGE_PROBES: "off",
     FAKE_T3_LINKS: linksFile,
     MARK_DIR: dirs.marks,
     ...(linksAfter ? { FAKE_T3_LINKS_AFTER: linksAfterFile } : {}),
@@ -403,7 +404,7 @@ test("a router stopped mid-hook takes the hook's process group with it; the clai
   await observe(t, factRecords("env-home"));
   const child = spawn(process.execPath, [SCRIPT, "acquire", "--run", "r1"], {
     cwd: t.dirs.repo,
-    env: { PATH: `${t.dirs.bin}:/usr/bin:/bin`, HOME: t.dirs.user, T3_BOXES_HOME: t.dirs.home, T3_SWARM_HOME: t.dirs.swarm, FAKE_T3_LINKS: path.join(t.root, "links.json"), MARK_DIR: t.dirs.marks },
+    env: { PATH: `${t.dirs.bin}:/usr/bin:/bin`, HOME: t.dirs.user, T3_BOXES_HOME: t.dirs.home, T3_SWARM_HOME: t.dirs.swarm, T3_SWARM_USAGE_PROBES: "off", FAKE_T3_LINKS: path.join(t.root, "links.json"), MARK_DIR: t.dirs.marks },
     stdio: ["ignore", "ignore", "ignore"],
   });
   const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));

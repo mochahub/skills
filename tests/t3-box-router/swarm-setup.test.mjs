@@ -21,7 +21,7 @@ function fixture(t) {
   const bin = path.join(dir, 'bin');
   for (const p of [repo, boxes, swarmHome, bin]) fs.mkdirSync(p);
   fs.writeFileSync(path.join(bin, 't3'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  const env = { ...process.env, HOME: dir, T3_BOXES_HOME: boxes, T3_SWARM_HOME: swarmHome, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const env = { ...process.env, HOME: dir, T3_BOXES_HOME: boxes, T3_SWARM_HOME: swarmHome, T3_SWARM_USAGE_PROBES: "off", PATH: `${bin}${path.delimiter}${process.env.PATH}` };
   const git = (...args) => assert.equal(spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).status, 0);
   git('init', '-q');
   git('config', 'user.name', 'Test');

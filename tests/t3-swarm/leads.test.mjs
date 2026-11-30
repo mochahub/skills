@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fixture, initRun } from './helpers.mjs';
+import { fixture, initRun , claudeUsageText, claudeResetPhrase } from './helpers.mjs';
 
 const weighted = (c) => { c.weights.leadSelection = 'weighted'; };
 const leadId = (p) => `${p.target.providerInstanceId}:${p.target.model}`;
@@ -62,8 +62,8 @@ test('a recent quota error steers Lead picks away from that bucket, without a co
   assert.equal(failover.failoverReason, 'crash');
 
   // only deprioritized: with every other bucket out, the recently failed bucket is still used
-  f.swOk('cooldown', 'claudeAgent', '1h');
-  f.swOk('cooldown', 'antigravity', '1h');
+  f.swOk('cooldown', 'claudeAgent', '1h', '--broad');
+  f.swOk('cooldown', 'antigravity', '1h', '--broad');
   assert.equal(f.swOk('pick-lead').bucket, 'codex');
 });
 
@@ -84,6 +84,7 @@ test('report --outcome quota on a Lead dispatched minutes ago fails over at once
   assert.equal(failed, 'claudeAgent:claude-fable-5-2'); // weighted: claudeAgent 10 beats codex 5
   const charged = f.readHealth().credits.leads[failed];
 
+  f.setClaudeUsage(claudeUsageText({ fableUsed: 100, reset: claudeResetPhrase(30) })); // claude /usage confirms the cap
   const rep = f.swOk('report', '--model', failed, '--outcome', 'quota', '--run', run, '--reset', '2h', '--reason', 'weekly cap');
   assert.equal(rep.leadFailover.automatic, true);
   assert.equal(rep.leadFailover.failoverFrom, failed);

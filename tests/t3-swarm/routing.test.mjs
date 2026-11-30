@@ -46,7 +46,7 @@ test('maxDepth caps keep a model out of deeper picks', (t) => {
 
 test('cooldown keys match provider:model, bare model, bucket and quoted globs', (t) => {
   const f = fixture(t);
-  const glob = f.swOk('cooldown', 'claudeAgent:claude-*', '1h');
+  const glob = f.swOk('cooldown', 'claudeAgent:claude-*', '1h', '--broad');
   assert.deepEqual(glob.affects.map((a) => a.model).sort(), ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5']);
   const bare = f.swOk('cooldown', 'gpt-6.1-terra', '30m');
   assert.deepEqual(bare.affects.map((a) => a.model), ['gpt-6.1-terra']);
@@ -71,8 +71,8 @@ test('singleBucket flags a router collapsed onto one real quota bucket', (t) => 
   assert.equal(healthy.singleBucket, undefined);
   assert.equal(f.swOk('pick-lead').singleBucket, undefined);
 
-  f.swOk('cooldown', 'codex', '1h');
-  f.swOk('cooldown', 'antigravity', '1h');
+  f.swOk('cooldown', 'codex', '1h', '--broad');
+  f.swOk('cooldown', 'antigravity', '1h', '--broad');
   // claudeAgent (10) plus cline-pass (0.5): the tiny bucket doesn't count as a second real bucket
   const worker = f.swOk('pick-worker', 'balanced');
   assert.equal(worker.singleBucket, true);
@@ -92,8 +92,24 @@ test('singleBucket flags a router collapsed onto one real quota bucket', (t) => 
 
 test('singleBucket stays off while a second bucket of weight >= 1 is eligible', (t) => {
   const f = fixture(t);
-  f.swOk('cooldown', 'codex', '1h');
+  f.swOk('cooldown', 'codex', '1h', '--broad');
   const pick = f.swOk('pick-worker', 'balanced'); // claudeAgent 10 + antigravity 1 + cline-pass 0.5
   assert.equal(pick.singleBucket, undefined);
   assert.deepEqual(pick.eligibleBuckets.sort(), ['antigravity', 'claudeAgent']);
+});
+
+test('a cooldown key that blocks several models needs --broad', (t) => {
+  const f = fixture(t);
+  const refused = f.sw('cooldown', 'antigravity', '7d', '--reason', 'Individual quota reached (gemini-4-neon)');
+  assert.equal(refused.status, 1);
+  assert.equal(refused.json.ok, false);
+  assert.match(refused.json.error, /would block \d+ models/);
+  assert.ok(refused.json.affects.length > 1);
+  assert.equal(f.readHealth().cooldowns?.antigravity, undefined);
+
+  // One model, or an env, needs no flag; the broad key goes through once confirmed.
+  f.swOk('cooldown', 'antigravity:gemini-4-argon', '1h');
+  f.swOk('cooldown', 'env:box-1', '10m');
+  const broad = f.swOk('cooldown', 'antigravity', '1h', '--broad');
+  assert.ok(broad.affects.length > 1);
 });

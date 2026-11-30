@@ -219,12 +219,14 @@ User configuration and runtime state live outside the installed skill so updates
 ~/.t3/swarm/
 ├── config.json          # Your Lead priority list, Worker tiers, billing buckets & option maps
 ├── health.json          # Locked, atomic cooldown windows, weighted round-robin credits & per-run Lead picks
+├── usage.json           # Cached usage-probe snapshots (Antigravity, Codex, Claude), 5-minute TTL
 ├── hooks.mjs            # Optional: export async function checkQuota(provider, model, bucket)
 ├── runs/<run-id>.md     # Single-file STATE.md per active Mode 2 run
 └── archive/             # Archived runs after `swarm.mjs finish <run-id>`
 ```
 
 - **Safe project overrides (opt-in):** By default, `.t3-swarm.json` in cloned repositories is **ignored** so untrusted repos cannot inject expensive options (`ultracode`, `ultrathink`, `auto_approve`). Set `"allowProjectOverride": true` in `~/.t3/swarm/config.json` to let trusted repos override `leads`/`workers` ordering (only for providers already defined in your global config; `staticOptions` and `providers` overrides are always stripped). Commit `.t3-swarm.json` if you want git worktrees to see it.
+- **Usage probes:** the swarm reads real remaining quota from `agy -p /usage`, `codex app-server` (`account/rateLimits/read`) and `claude -p /usage` (no tokens): exhausted quota groups are skipped until their own reset, and quota reports use the provider's reset time. Each fails open. Details and switches: `skills/t3-swarm/references/quota.md`.
 - **Custom quota hooks:** Create `~/.t3/swarm/hooks.mjs` exporting `async function checkQuota(provider, model, bucket) { return { available: true }; }`—it survives skill upgrades automatically.
 
 See [`skills/t3-swarm/references/config.example.json`](../../skills/t3-swarm/references/config.example.json) for a complete multi-provider example.
@@ -272,9 +274,9 @@ node "$SCRIPT" pick-worker fast --place local            # work that must run on
 node "$SCRIPT" cooldown env:box-1 30m                    # skip a box that stopped answering
 
 # Mark a cooldown (1 minute to 7 days), scoped to what actually ran out
-node "$SCRIPT" cooldown codex --until 2026-11-24T08:00:00Z --reason "plan limit"   # whole bucket
+node "$SCRIPT" cooldown codex --until 2026-11-24T08:00:00Z --reason "plan limit" --broad   # whole bucket
 node "$SCRIPT" cooldown claudeAgent:claude-fable-5-2 7d --reason "weekly model cap"  # one model
-node "$SCRIPT" cooldown 'antigravity:claude-*' 1h42m                                # model family (quote globs)
+node "$SCRIPT" cooldown 'antigravity:claude-*' 1h42m --broad                        # quota group (quote globs)
 node "$SCRIPT" clear-cooldown codex
 
 # Archive a run once its ledger says Status: COMPLETE (--force for an abandoned run)

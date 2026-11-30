@@ -11,6 +11,7 @@
  *   - Single-file run state ledgers (~/.t3/swarm/runs/<run-id>.md) with a Status line that gates `finish`
  *   - Lead failover selection (falling back to the heavy worker pool) & tier:depth worker routing with
  *     the Lead's bucket weighted down
+ *   - Usage probes (swarm-usage.mjs): real remaining quota from each provider's CLI (Antigravity, Codex, Claude)
  *   - Optional user quota hook (~/.t3/swarm/hooks.mjs -> export async function checkQuota(...))
  */
 
@@ -23,6 +24,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { acquireLock, releaseLock, withLockSync } from "./swarm-lock.mjs";
 import { OUTCOMES, applyOutcome, decayFactor, decayTable, normalizeOutcome, appendHistory } from "./swarm-outcomes.mjs";
 import { readRouter, routerCooldown, activeLease, routerScript, routerPlace, routerRelease } from "./swarm-router.mjs";
+import { probedProviders, probeEnabled, probeSource, readUsage, exhaustion, exhaustedWindows, groupsFor, summarize as summarizeUsage } from "./swarm-usage.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SKILL_DIR = path.resolve(path.dirname(SCRIPT_PATH), "..");
@@ -36,6 +38,7 @@ const RUNS_DIR = path.join(SWARM_HOME, "runs");
 const ARCHIVE_DIR = path.join(SWARM_HOME, "archive");
 const HOOKS_PATH = path.join(SWARM_HOME, "hooks.mjs");
 const HISTORY_PATH = path.join(SWARM_HOME, "history.jsonl");
+const USAGE_PATH = path.join(SWARM_HOME, "usage.json");
 
 const DEPTH_ORDER = ["low", "medium", "high", "deep"];
 const VALID_TIERS = ["heavy", "balanced", "fast"];
@@ -92,7 +95,31 @@ async function loadHooks() {
   }
 }
 
+// Usage probes (swarm-usage.mjs): a provider's real remaining quota, fetched before the health lock and read
+// synchronously inside it. A model whose quota group is exhausted is skipped until that window refreshes.
+const usageSnapshots = {};
+const numDefault = (v, d) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
+const usageMinRemaining = (config = activeConfig) => numDefault(config?.defaults?.usageMinRemaining, 0.02);
+const usageTtlMs = (config = activeConfig) => numDefault(config?.defaults?.usageTtlMinutes, 5) * 60_000;
+const transientQuotaMinutes = (config = activeConfig) => numDefault(config?.defaults?.transientQuotaMinutes, 15);
+
+async function prefetchUsage(config, { force = [] } = {}) {
+  const used = new Set(configuredEntries(config).map(({ entry }) => entry.provider));
+  const providers = probedProviders().filter((p) => used.has(p) && probeEnabled(config, p));
+  if (!providers.length) return;
+  const snaps = await readUsage(providers, { cacheFile: USAGE_PATH, ttlMs: usageTtlMs(config), force });
+  for (const [provider, snap] of Object.entries(snaps)) {
+    usageSnapshots[provider] = snap;
+    if (!snap.ok) hookWarnings.push(`The ${provider} usage probe failed (${snap.error}); its quota isn't checked until it works.`);
+  }
+}
+
+const usageNote = (ex) =>
+  `usage:${ex.group} ${ex.exhausted.map((w) => `${w.window} ${Math.round(w.remaining * 100)}%`).join(", ")}${ex.resetAt ? ` until ${ex.resetAt}` : ""}`;
+
 async function checkQuota(provider, model, bucket) {
+  const ex = exhaustion(usageSnapshots[provider], model, usageMinRemaining());
+  if (ex) return { available: false, reason: usageNote(ex) };
   const hooks = await loadHooks();
   if (hooks && typeof hooks.checkQuota === "function") {
     try {
@@ -724,7 +751,7 @@ function buildTarget(config, entry, depth) {
 }
 
 // Flags that never take a value, so `--force-wave fast:low` keeps fast:low as a positional.
-const BOOLEAN_FLAGS = new Set(["force-wave", "read-only", "force", "delete-remote-branch", "help"]);
+const BOOLEAN_FLAGS = new Set(["force-wave", "read-only", "force", "delete-remote-branch", "help", "broad"]);
 function parseFlags(argv) {
   const positional = [];
   const flags = {};
@@ -1186,6 +1213,8 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
     eligibleBuckets: effectiveBuckets(eligible),
     ...singleBucketInfo(effectiveBuckets(eligible), tier),
   };
+  const usageBlocked = skipped.filter((x) => String(x.reason).startsWith("usage:"));
+  if (usageBlocked.length) pick.usageBlocked = usageBlocked;
   if (where.delegate) return pick; // the caller books it through box-router
   if (envs.length) {
     const placed = chooseEnvironment(config, health, { provider: chosen.entry.provider, place: where.place, batch: where.envBatch });
@@ -1707,6 +1736,81 @@ function parseReset(raw) {
   return { error: `Invalid --reset "${raw}". Use a duration (45m, 1h42m, 7d) or a future ISO time.` };
 }
 
+// The cooldown a quota report gets. With a usage snapshot for the provider: an exhausted group cools that
+// model and every configured model in the same group (one provider:model key each) until the provider's own
+// reset time; a group with quota left means the error was transient, so the cooldown is short. Without one,
+// the reporter's --reset (else defaults.cooldownMinutes) stands.
+function planQuotaCooldown(config, { provider, model, id, untilMs }) {
+  const snap = usageSnapshots[provider];
+  const groups = groupsFor(snap, model);
+  if (!groups.length) return { untilMs, siblings: [] };
+  const source = probeSource(provider);
+  const ex = exhaustion(snap, model, usageMinRemaining(config));
+  if (ex) {
+    const siblings = [...new Set(configuredEntries(config)
+      .filter(({ entry }) => entry.provider === provider && groupsFor(snap, entry.model).some((g) => ex.groups.includes(g.name)))
+      .map(({ entry }) => entryId(entry)))].filter((x) => x !== id);
+    const resetMs = ex.resetAt ? Math.min(Date.parse(ex.resetAt), Date.now() + MAX_COOLDOWN_MINUTES * 60_000) : untilMs;
+    return {
+      untilMs: resetMs,
+      siblings,
+      usage: { source, group: ex.group, exhausted: ex.exhausted, resetAt: ex.resetAt, ...(siblings.length ? { alsoCooled: siblings } : {}), ...(untilMs && ex.resetAt ? { replacedReset: new Date(untilMs).toISOString() } : {}) },
+    };
+  }
+  const names = groups.map((g) => g.name).join(" + ");
+  const shortMs = Date.now() + transientQuotaMinutes(config) * 60_000;
+  return {
+    untilMs: untilMs ? Math.min(untilMs, shortMs) : shortMs,
+    siblings: [],
+    usage: { source, group: names, transient: true, note: `${names} still has quota, so this error was transient: cooled down for at most ${transientQuotaMinutes(config)} minutes.` },
+  };
+}
+
+// `cooldown <key>` when every model it blocks is on one probed provider: re-probe, then per quota group take
+// its real reset when exhausted, else the requested time capped at the group's next refresh (or the transient
+// cap when nothing in it is waiting to refresh). The key's cooldown lasts until the latest of those. Null
+// (requested time stands) for other keys, or when the probe fails or a model isn't in any group.
+async function planManualCooldown(config, affects, untilMs) {
+  const providers = [...new Set(affects.map((a) => a.provider))];
+  if (providers.length !== 1 || !probedProviders().includes(providers[0]) || !probeEnabled(config, providers[0])) return null;
+  await prefetchUsage(config, { force: providers });
+  const snap = usageSnapshots[providers[0]];
+  const groups = new Map();
+  for (const a of affects) {
+    const gs = groupsFor(snap, a.model);
+    if (!gs.length) return null;
+    for (const g of gs) groups.set(g.name, g);
+  }
+  const min = usageMinRemaining(config);
+  const quotaLeft = [];
+  const perGroup = [];
+  for (const g of groups.values()) {
+    const ex = exhaustedWindows(g, min);
+    if (ex.length) {
+      if (ex.some((w) => !w.resetAt)) return null; // exhausted with no known reset: keep the requested time
+      perGroup.push({ group: g.name, exhausted: true, untilMs: Math.max(...ex.map((w) => Date.parse(w.resetAt))) });
+      continue;
+    }
+    quotaLeft.push(g.name);
+    const resets = g.windows.map((w) => w.resetAt).filter(Boolean).map(Date.parse);
+    const capMs = resets.length ? Math.max(...resets) : Date.now() + transientQuotaMinutes(config) * 60_000;
+    perGroup.push({ group: g.name, exhausted: false, untilMs: Math.min(untilMs, capMs) });
+  }
+  // An exhausted group blocks its models until its reset; otherwise the key lasts until the latest cap.
+  const blocking = perGroup.filter((x) => x.exhausted);
+  const finalMs = Math.min(Math.max(...(blocking.length ? blocking : perGroup).map((x) => x.untilMs)), Date.now() + MAX_COOLDOWN_MINUTES * 60_000);
+  return {
+    untilMs: finalMs,
+    quotaLeft: blocking.length ? null : quotaLeft,
+    source: probeSource(providers[0]),
+    usage: {
+      source: probeSource(providers[0]),
+      groups: perGroup.map((x) => ({ group: x.group, exhausted: x.exhausted, until: new Date(x.untilMs).toISOString() })),
+      ...(finalMs !== untilMs ? { requestedUntil: new Date(untilMs).toISOString() } : {}),
+    },
+  };
+}
+
 // A quota error on one model: cool down that model only (the narrowest key) until the reset, and remember
 // the error on its bucket so Lead picks steer away from that bucket for defaults.quotaSkipHours.
 function recordQuota(config, health, id, { untilMs = null, reason = "quota" } = {}) {
@@ -1904,7 +2008,9 @@ Commands:
                                            A contract needs --owner <stream|all> (who implements it); an ack
                                            names it ("#4 ok"); --replaces <n> supersedes contract #n.
   board <run-id> [--since n] [--for s]     Read the board: posts, who holds which paths, open asks, contracts
-  cooldown <key> [duration] [--until t]    Put a key in cooldown (default: defaults.cooldownMinutes)
+  cooldown <key> [duration] [--until t] [--broad]
+                                           Put a key in cooldown (default: defaults.cooldownMinutes); a key
+                                           that blocks more than one model is refused without --broad
   clear-cooldown <key|all>                 Clear cooldown(s)
   boxes register|show --run <id> ['<json>']  Record or show a run's boxes (from the user's box skill + T3)
 
@@ -1914,6 +2020,7 @@ Cooldown keys (scope the cooldown to what actually ran out):
   <provider>           every model on that T3 provider
   <model>              that model id on every provider
   globs                quote them, e.g. 'antigravity:claude-*'
+Every key but <provider>:<model> and env:<label> usually blocks several models: add --broad to confirm.
 Duration: minutes ("90") or "45m", "1h42m", "7d" (1 minute to 7 days).
 --until: an ISO time, e.g. 2026-11-24T00:00:00Z (clamped to 7 days).
 
@@ -1924,6 +2031,7 @@ Options:
   --force-wave       Bypass the wave cap (the ledger's maxParallel, counted across calls until each pick is reported)
   --read-only        pick-worker(s): a review/research task (forwarded to box-router place when it supports it)
   --reason "..."     Optional note when setting a cooldown
+  --broad            cooldown: confirm a key that blocks more than one model (whole account, plan or group)
   --force            finish: archive even if the ledger Status is not COMPLETE
   --run <run-id>     pick-lead: reuse this run's Lead while healthy; otherwise fail over and record it
   --stream <name>    pick-lead: the workstream this Lead owns (or "integrate" for the final merge pass,
@@ -2017,6 +2125,27 @@ load then; prefer Mode 1 or solo.
     if (loaded.ok && affects.length === 0) {
       warnings.push(`"${key}" matches no configured lead or worker; cooldown saved anyway.`);
     }
+    // A key that blocks several models must be a deliberate choice: one model's error recorded on a whole
+    // provider or bucket hides every healthy model on it (and can outlive the real reset by days).
+    if (!key.startsWith("env:") && affects.length > 1 && flags.broad !== true) {
+      out(
+        {
+          ok: false,
+          error: `"${key}" would block ${affects.length} models. Cool down only what ran out: one model → <provider>:<model>. Add --broad only when several models really share the limit: a quota group (a quoted glob such as 'antigravity:gemini-*') or the whole account (the bucket).`,
+          affects,
+        },
+        1
+      );
+      return;
+    }
+    // A manual cooldown on probed models follows the provider's numbers too: an exhausted group is cooled until
+    // its real reset, and one with quota left is never held past its next refresh.
+    const usagePlan = loaded.ok && !key.startsWith("env:") ? await planManualCooldown(loaded.config, affects, untilMs) : null;
+    if (usagePlan) {
+      untilMs = usagePlan.untilMs;
+      minutes = Math.max(1, Math.ceil((untilMs - Date.now()) / 60_000));
+      if (usagePlan.quotaLeft?.length) warnings.push(`${usagePlan.source} shows quota left in ${usagePlan.quotaLeft.join(", ")}, so this cooldown is capped at its next refresh. For a quota error, use report --outcome quota: it re-reads usage and cools the whole group until the real reset.`);
+    }
     if (key.startsWith("env:") && activeLease(router(), currentRun())) {
       warnings.push(`This run's boxes are routed by t3-box-router: also record it there (done --slot <id> --outcome unreachable, or report ${key.slice(4)} unreachable), or the router keeps placing work on ${key.slice(4)}.`);
     }
@@ -2051,6 +2180,7 @@ load then; prefer Mode 1 or solo.
           key,
           cooldown: health.cooldowns[key],
           affects,
+          ...(usagePlan ? { usage: usagePlan.usage } : {}),
           ...leadCheck,
           ...(warnings.length ? { warnings } : {}),
         },
@@ -2375,6 +2505,14 @@ load then; prefer Mode 1 or solo.
 
   if (cmd === "doctor") {
     const { errors, warnings } = validateConfig(config);
+    await prefetchUsage(config);
+    const usage = {};
+    for (const [provider, snap] of Object.entries(usageSnapshots)) {
+      usage[provider] = summarizeUsage(snap);
+      if (!snap.ok) warnings.push(`The ${provider} usage probe failed (${snap.error}): picks can't see its real quota. Sign in to its CLI, or set "usageProbes": { "${provider}": false }.`);
+      const unmatched = configuredEntries(config).filter(({ entry }) => entry.provider === provider && snap.ok && !groupsFor(snap, entry.model).length).map(({ entry }) => entry.model);
+      if (unmatched.length) warnings.push(`${snap.source} lists no quota group for ${[...new Set(unmatched)].join(", ")}; those models aren't quota-checked.`);
+    }
     const writable = checkWritable(SWARM_HOME);
     if (!writable) {
       errors.push(`SWARM_HOME (${SWARM_HOME}) is not writable. Mode 2 requires auto or full-access runtime mode.`);
@@ -2437,6 +2575,7 @@ load then; prefer Mode 1 or solo.
         writable,
         hooksLoaded: hooksPresent && !hookError,
         ...(hookError ? { hookError } : {}),
+        ...(Object.keys(usage).length ? { usage } : {}),
         quotaSkipHours: quotaSkipHours(config),
         outcomeDecay: healthRes.outcomeDecay,
         recentQuotaErrors: healthRes.recentQuotaErrors,
@@ -2700,6 +2839,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       out({ ok: false, error: `Run ${runId} has no workstream "${stream}". Known: ${runStreams(runId).join(", ") || "none"}.` }, 1);
       return;
     }
+    await prefetchUsage(config);
     const res = await withHealth(async (health) => {
       // The integration pass merges what the workstreams built, so it waits until the board is settled:
       // every workstream COMPLETE, every contract owned and acked, no open asks. Checked on the first
@@ -2844,8 +2984,14 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
     const slot = typeof flags.slot === "string" ? flags.slot : null;
     const reason = typeof flags.reason === "string" ? flags.reason : null;
     const known = configuredEntries(config).some(({ entry }) => entryId(entry) === id);
+    // A quota error on a probed provider re-reads its usage, so the cooldown follows the provider's numbers.
+    const provider = id.slice(0, id.indexOf(":"));
+    const model = id.slice(id.indexOf(":") + 1);
+    if (outcome === "quota") await prefetchUsage(config, { force: [provider] });
+    const quotaPlan = outcome === "quota" ? planQuotaCooldown(config, { provider, model, id, untilMs: reset.untilMs }) : null;
     const res = await withHealth(async (health) => {
       const at = new Date().toISOString();
+      const priorOutcome = health.outcomes[id] ? { ...health.outcomes[id] } : null;
       health.outcomes[id] = applyOutcome(health.outcomes[id], outcome, at);
       const released = releaseWave(health, { run: runId, stream, slot, model: id });
       const payload = { ok: true, model: id, outcome, stats: health.outcomes[id] };
@@ -2855,7 +3001,18 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       if (released?.via === "t3-box-router") payload.next = `Release the router booking too: box-router done --slot ${released.id} --outcome ok|failed|unreachable`;
       if (!known) payload.warnings = [`${id} is not a configured lead or worker; recorded anyway.`];
       if (outcome === "quota") {
-        payload.quotaRecorded = recordQuota(config, health, id, { untilMs: reset.untilMs, reason: reason || "quota" });
+        // A probe only sees the limits its CLI lists. A second quota error on this model while the probe still
+        // shows headroom means a limit it doesn't list: keep the reported reset instead of another short one.
+        const prior = priorOutcome;
+        if (quotaPlan.usage?.transient && prior?.lastOutcome === "quota" && prior.lastAt && Date.now() - Date.parse(prior.lastAt) < quotaSkipMs(config)) {
+          quotaPlan.untilMs = reset.untilMs;
+          quotaPlan.usage = { ...quotaPlan.usage, transient: false, note: `${quotaPlan.usage.source} shows quota left, but ${id} hit quota again within ${quotaSkipHours(config)} h, so it is a limit the probe doesn't list: kept the reported reset.` };
+        }
+        payload.quotaRecorded = recordQuota(config, health, id, { untilMs: quotaPlan.untilMs, reason: reason || "quota" });
+        if (quotaPlan.usage) {
+          payload.usage = quotaPlan.usage;
+          for (const sibling of quotaPlan.siblings) recordQuota(config, health, sibling, { untilMs: quotaPlan.untilMs, reason: `${quotaPlan.usage.group} quota exhausted (${quotaPlan.usage.source})` });
+        }
         const failover = await leadAutoFailover(config, health, { runId, stream, id });
         if (failover) payload.leadFailover = failover;
       }
@@ -2888,6 +3045,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       out({ ok: false, error: `Requested ${specs.length} parallel workers, exceeding maxParallelWorkers (${maxParallel}). Split into smaller waves or pass --force-wave.` }, 1);
       return;
     }
+    await prefetchUsage(config);
     const res = await withHealth(async (health) => {
       const wave = await pickWave(config, health, specs, {
         avoidSet: parseCsvSet(flags.avoid),

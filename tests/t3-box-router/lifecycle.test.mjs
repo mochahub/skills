@@ -116,6 +116,7 @@ function setup({ machines, defaults = {}, links = {}, linksUp = null, linksDown 
     HOME: dirs.user,
     T3_BOXES_HOME: dirs.home,
     T3_SWARM_HOME: dirs.swarm,
+    T3_SWARM_USAGE_PROBES: "off",
     FAKE_T3_LINKS: linksFile,
     MARK_DIR: dirs.marks,
     ...(linksUp ? { FAKE_T3_LINKS_UP: upFile } : {}),

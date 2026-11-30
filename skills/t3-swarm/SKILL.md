@@ -43,7 +43,8 @@ node "<script-path>" doctor
 
 Details and examples: **`references/quota.md`**.
 
-- **Scope a cooldown to what ran out:** one model's cap → `cooldown <provider>:<model> --until <reset>`; a model family on a shared harness → a quoted glob (`'antigravity:claude-*'`); the whole account → the bucket. Pass the reset from the error (`1h42m`, `7d`, `--until <ISO>`), and check `affects` / `warnings` in the output.
+- **Scope a cooldown to what ran out:** one model's cap → `cooldown <provider>:<model> --until <reset>`; a quota group on a shared harness → a quoted glob (`'antigravity:gemini-*'`); the whole account → the bucket. A key that blocks more than one model needs `--broad`; an Antigravity quota error never cools the whole provider (its Gemini and Claude/GPT groups have separate limits). Pass the reset from the error (`1h42m`, `7d`, `--until <ISO>`), and check `affects` / `warnings` in the output.
+- **Usage probes:** for Antigravity, Codex and Claude, picks and `report --outcome quota` read the real quota from the provider's CLI (no tokens): an exhausted quota group is skipped until its own reset time, and a quota error while the group still has quota gets only a short cooldown. They fail open. `doctor` shows the snapshots; see `references/quota.md`.
 - **Weights:** each billing bucket gets work in proportion to `weights` in `config.json`; `--avoid <bucket>` scales a bucket down (×0.5), it doesn't exclude it. Don't hand-pick models to spare a quota; change weights through `t3-swarm-setup`.
 - **`singleBucket: true`** on `pick-lead` / `pick-worker(s)` means every eligible candidate bills to one quota bucket: `--avoid` is a no-op and a swarm drains that one quota in parallel. Tell the user (`singleBucketWarning`) and prefer Mode 1 or solo over Mode 2 until another bucket is back.
 - **Report outcomes:** `report --model <provider:model> --outcome done|blocked|quota` after each delegate returns. Repeated `blocked` decays that model's weight; `quota` cools that model down (`--reset <time>`) and keeps Lead picks off its bucket for a few hours.
@@ -63,7 +64,7 @@ Details and examples: **`references/quota.md`**.
    - Choose `isolation: "shared"` for quick single-track edits on a clean checkout and for read-only review/research, or `isolation: "worktree"` if the working tree has unrelated dirty changes or the edit is risky.
    - Pass the returned `target` object unchanged to `delegate_task`. Never hand-pick a model outside `config.json`.
 4. **Failure handling** (after any outcome, `report --model <provider:model> --outcome done|blocked|quota`):
-   - Quota/rate-limit error → `report --outcome quota --reset <reset>` (cools that model down; use `cooldown <bucket>` if the whole account is out), re-run `pick-worker`, and retry once.
+   - Quota/rate-limit error → `report --outcome quota --reset <reset>` (cools that model down; use `cooldown <bucket> --broad` only if the whole account is out), re-run `pick-worker`, and retry once.
    - Returned without a `STATUS:` line (e.g. it ended its turn while a test ran in the background) → it is not done. Inspect its diff, then send one finishing pass or finish the small remainder yourself; don't restart from scratch.
    - Technical blocker/stuck → bump once (`medium → high` or `balanced → heavy`) rather than retrying the exact same tier.
 5. **Verify before reporting:** Check the worker's reported diff/files and verification output before summarizing cleanly for the user.
@@ -87,7 +88,7 @@ Details and examples: **`references/quota.md`**.
    ```bash
    node "<script-path>" pick-lead --depth high --run <runId>
    ```
-   - Always pass `--run <runId>` (from `init`): the Lead then sticks to the run while healthy, so a check never changes it. If the user says a bucket is low on quota, `cooldown <bucket>` first.
+   - Always pass `--run <runId>` (from `init`): the Lead then sticks to the run while healthy, so a check never changes it. If the user says a bucket is low on quota, `cooldown <bucket> --broad` first.
    - **`singleBucket: true`** here: say so and offer Mode 1 or solo instead (*Quota* above).
 
 3. **Dispatch the Lead (`delegate_task`):**
