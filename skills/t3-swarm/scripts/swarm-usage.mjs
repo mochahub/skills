@@ -349,9 +349,9 @@ export function exhaustedWindows(group, minRemaining, now = Date.now()) {
  * window of any group covering it is at or below minRemaining (resetAt is when the last of them refreshes,
  * null if unknown), else null.
  */
-export function exhaustion(snapshot, model, minRemaining) {
+export function exhaustion(snapshot, model, minRemaining, now = Date.now()) {
   const exhausted = [];
-  for (const g of groupsFor(snapshot, model)) for (const w of exhaustedWindows(g, minRemaining)) exhausted.push({ ...w, group: g.name });
+  for (const g of groupsFor(snapshot, model)) for (const w of exhaustedWindows(g, minRemaining, now)) exhausted.push({ ...w, group: g.name });
   if (!exhausted.length) return null;
   const groups = [...new Set(exhausted.map((w) => w.group))];
   const resets = exhausted.map((w) => w.resetAt);

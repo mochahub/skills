@@ -339,14 +339,16 @@ test("an attempt is not repeated inside the retry window, and exit 75 restarts n
 });
 
 test("a hook past its timeout is stopped with its whole process group, within the bound", { timeout: 30_000 }, async () => {
-  const t = setup({ machines: { "home-box": { env: "env-home", hook: "stuck", timeoutMs: 1000 } }, links: { "env-home": "offline" } });
+  const t = setup({ machines: { "home-box": { env: "env-home", hook: "stuck", timeoutMs: 3000 } }, links: { "env-home": "offline" } });
   await observe(t, factRecords("env-home"));
   const r = await t.run(["acquire", "--run", "r1"]);
   const rep = entry(r.json.bringUp, "home-box");
   assert.equal(rep.outcome, "timeout", JSON.stringify(r.json));
-  assert.equal(rep.timeoutMs, 1000);
-  // 1 s timeout + 5 s SIGTERM grace, with slack for process start; never the hook's own 60 s.
-  assert.ok(r.ms < 12_000, `took ${r.ms} ms`);
+  assert.equal(rep.timeoutMs, 3000);
+  // 3 s, not the 1 s minimum: under a loaded full-suite run the hook's shell can take over a second to start,
+  // and a SIGTERM before its trap leaves no grandchild to check.
+  // 3 s timeout + 5 s SIGTERM grace, with slack for process start; never the hook's own 60 s.
+  assert.ok(r.ms < 15_000, `took ${r.ms} ms`);
   const pid = Number(fs.readFileSync(path.join(t.dirs.marks, "grandchild.pid"), "utf8"));
   assert.ok(await waitFor(() => !alive(pid), 3000), `grandchild ${pid} survived`);
   assert.equal(t.readState().bringUp["home-box"].outcome, "timeout");

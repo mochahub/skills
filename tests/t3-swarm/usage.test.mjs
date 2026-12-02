@@ -147,8 +147,8 @@ test('parseClaudeUsage: all-models and per-model weeks, reset phrases in the nam
   assert.equal(snap.groups[0].windows[0].resetAt, '2026-11-29T21:30:00.000Z');
   assert.equal(snap.groups[1].windows[0].resetAt, '2026-12-01T21:00:00.000Z'); // EST, UTC-5
   assert.ok(Math.abs(snap.groups[1].windows[0].remaining - 0.13) < 1e-9);
-  assert.equal(exhaustion(snap, 'claude-fable-5-2', 0.02).group, 'Week (Fable)');
-  assert.equal(exhaustion(snap, 'claude-opus-5-5', 0.02), null);
+  assert.equal(exhaustion(snap, 'claude-fable-5-2', 0.02, now).group, 'Week (Fable)');
+  assert.equal(exhaustion(snap, 'claude-opus-5-5', 0.02, now), null);
   assert.equal(parseClaudeReset('Jul 1 at 4pm (America/Toronto)', now), '2027-07-01T20:00:00.000Z'); // EDT, next year
   assert.equal(parseClaudeReset('9am (UTC)', now), '2026-11-30T09:00:00.000Z'); // already past today
   assert.equal(parseClaudeReset('soon', now), null);
