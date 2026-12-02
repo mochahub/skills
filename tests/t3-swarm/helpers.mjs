@@ -59,6 +59,9 @@ export function fixture(t, opts = {}) {
   };
   delete env.T3_SWARM_LOCK_TIMEOUT_MS;
   delete env.T3_SWARM_USAGE_PROBES;
+  delete env.T3_ACP_MCP_NODE;
+  delete env.T3_ACP_MCP_ENTRYPOINT;
+  delete env.T3_ACP_MCP_CALL;
 
   const cfg = structuredClone(exampleConfig);
   const edited = opts.config ? opts.config(cfg) : undefined;

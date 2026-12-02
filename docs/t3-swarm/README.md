@@ -131,7 +131,7 @@ For long Mode 2 runs, you can have the Coordinator post automatic progress updat
 }
 ```
 
-- When enabled (or when you ask for periodic updates on a single run), the Coordinator creates a thread-bound T3 `schedule_task` right after launching the Lead and deletes it as soon as the run finishes, escalates, or is cancelled.
+- When enabled (or when you ask for periodic updates on a single run), the Coordinator creates a thread-bound T3 `schedule_task` right after launching the Lead (falling back to `swarm.mjs status-schedule` over T3 Code's ACP MCP CLI bridge on harnesses that omit `schedule_task` from MCP tool declarations) and deletes it as soon as the run finishes, escalates, or is cancelled.
 - **Zero extra process on the Lead or workers:** On each tick, the Coordinator reads `STATE.md` and `t3_thread_read` on the active Lead thread (plus `t3_thread_list` for worker running/completed counts when needed) without interrupting a busy Lead or burning flagship Lead quota. Short runs that finish before the first interval never trigger an update at all.
 - Never used in Mode 1, and ignored in repo `.t3-swarm.json` overrides.
 

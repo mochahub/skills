@@ -24,6 +24,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { acquireLock, releaseLock, withLockSync } from "./swarm-lock.mjs";
 import { OUTCOMES, applyOutcome, decayFactor, decayTable, normalizeOutcome, appendHistory } from "./swarm-outcomes.mjs";
 import { readRouter, routerCooldown, activeLease, routerScript, routerPlace, routerRelease } from "./swarm-router.mjs";
+import {
+  acpBridgeAvailable,
+  callAcpMcp,
+  parseLeadSpecs,
+  slugFromRunId,
+  validateEveryMs,
+  buildStatusPrompt,
+  readScheduleMeta,
+  writeScheduleMeta,
+  removeScheduleMeta,
+} from "./swarm-schedule.mjs";
 import { probedProviders, probeEnabled, probeSource, readUsage, exhaustion, exhaustedWindows, groupsFor, summarize as summarizeUsage } from "./swarm-usage.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -58,6 +69,7 @@ const KNOWN_COMMANDS = new Set([
   "boxes",
   "report",
   "clear-outcomes",
+  "status-schedule",
 ]);
 const DEFAULT_BUCKET_ALIASES = {
   "openai-codex": "codex",
@@ -974,7 +986,31 @@ function stopViewer(runId) {
   return stopped;
 }
 
-function resolveStatusUpdates(config) {
+function stopStatusSchedule(runId) {
+  const meta = readScheduleMeta(RUNS_DIR, runId);
+  if (!meta?.scheduledTaskId) return null;
+  if (!acpBridgeAvailable()) {
+    removeScheduleMeta(RUNS_DIR, runId);
+    return {
+      deleted: false,
+      scheduledTaskId: meta.scheduledTaskId,
+      hint: "T3 ACP CLI bridge is unavailable in this shell; call `delete_scheduled_task` with this scheduledTaskId.",
+    };
+  }
+  const res = callAcpMcp("delete_scheduled_task", { scheduledTaskId: meta.scheduledTaskId });
+  if (res.ok || /not found|does not exist/i.test(res.error || "")) {
+    removeScheduleMeta(RUNS_DIR, runId);
+    return { deleted: true, scheduledTaskId: meta.scheduledTaskId };
+  }
+  return {
+    deleted: false,
+    scheduledTaskId: meta.scheduledTaskId,
+    error: res.error,
+    hint: "Call `delete_scheduled_task` with this scheduledTaskId.",
+  };
+}
+
+function resolveStatusUpdates(config, runId = null) {
   const su = config.statusUpdates;
   if (!su || typeof su !== "object" || Array.isArray(su) || su.enabled !== true) {
     return { enabled: false };
@@ -985,10 +1021,17 @@ function resolveStatusUpdates(config) {
     su.intervalMinutes <= MAX_STATUS_UPDATE_MINUTES
       ? su.intervalMinutes
       : DEFAULT_STATUS_UPDATE_MINUTES;
+  const everyMs = intervalMinutes * 60_000;
   return {
     enabled: true,
     intervalMinutes,
-    everyMs: intervalMinutes * 60_000,
+    everyMs,
+    acpBridgeAvailable: acpBridgeAvailable(),
+    ...(runId
+      ? {
+          cli: `node "${SCRIPT_PATH}" status-schedule create --run ${runId} --lead "<Lead's childThreadId>" --every-ms ${everyMs}`,
+        }
+      : {}),
   };
 }
 
@@ -2013,6 +2056,9 @@ Commands:
                                            that blocks more than one model is refused without --broad
   clear-cooldown <key|all>                 Clear cooldown(s)
   boxes register|show --run <id> ['<json>']  Record or show a run's boxes (from the user's box skill + T3)
+  status-schedule create|update|delete|list [--run <id>] [--lead <id|s=id,...>] [--every-ms <ms>] [--id <taskId>]
+                                           Manage T3 interval status check-ins via the ACP MCP CLI bridge
+                                           (fallback when a harness drops the schedule_task MCP tool)
 
 Cooldown keys (scope the cooldown to what actually ran out):
   <provider>:<model>   one model only, e.g. claudeAgent:claude-fable-5-2
@@ -2359,6 +2405,206 @@ load then; prefer Mode 1 or solo.
     return;
   }
 
+  if (cmd === "status-schedule") {
+    const sub = positional[1];
+    if (!sub || !["create", "update", "delete", "list"].includes(sub)) {
+      out(
+        {
+          ok: false,
+          error:
+            "Usage: swarm.mjs status-schedule <create|update|delete|list> [--run <runId>] [--lead <id|stream=id,...>] [--every-ms <ms>] [--title \"...\"] [--prompt \"...\"] [--id <scheduledTaskId>] [--enabled true|false]",
+        },
+        1
+      );
+      return;
+    }
+
+    if (sub === "list") {
+      const res = callAcpMcp("list_scheduled_tasks", {});
+      if (!res.ok) {
+        out({ ok: false, code: res.code, error: res.error }, 1);
+        return;
+      }
+      out({ ok: true, tasks: res.result?.tasks ?? [], via: "acp-mcp-call" });
+      return;
+    }
+
+    const rawRun = typeof flags.run === "string" ? flags.run.trim() : "";
+    const runId = rawRun ? path.basename(rawRun.endsWith(".md") ? rawRun.slice(0, -3) : rawRun) : null;
+    if (runId && !RUN_ID_RE.test(runId)) {
+      out({ ok: false, error: `Invalid --run id "${rawRun}".` }, 1);
+      return;
+    }
+
+    if (sub === "delete") {
+      const existing = runId ? readScheduleMeta(RUNS_DIR, runId) : null;
+      const scheduledTaskId =
+        (typeof flags.id === "string" && flags.id.trim()) || existing?.scheduledTaskId || null;
+      if (!scheduledTaskId) {
+        out(
+          {
+            ok: false,
+            error: runId
+              ? `No saved scheduledTaskId for run ${runId}; pass --id <scheduledTaskId>.`
+              : "Missing --id <scheduledTaskId> or --run <runId>.",
+          },
+          1
+        );
+        return;
+      }
+      const res = callAcpMcp("delete_scheduled_task", { scheduledTaskId });
+      if (!res.ok) {
+        out({ ok: false, code: res.code, scheduledTaskId, error: res.error }, 1);
+        return;
+      }
+      if (runId) removeScheduleMeta(RUNS_DIR, runId);
+      out({ ok: true, scheduledTaskId, deleted: res.result?.deleted ?? true, via: "acp-mcp-call" });
+      return;
+    }
+
+    const leads = typeof flags.lead === "string" ? parseLeadSpecs(flags.lead) : [];
+    const statePath = runId ? path.join(RUNS_DIR, `${runId}.md`) : null;
+    const streamLedgers =
+      runId && fs.existsSync(statePath)
+        ? runStreams(runId).map((name) => ({ name, statePath: streamLedgerPath(runId, name) }))
+        : [];
+
+    if (sub === "create") {
+      let defaultEveryMs = DEFAULT_STATUS_UPDATE_MINUTES * 60_000;
+      const loadedCfg = loadConfig(flags.config);
+      if (loadedCfg.ok) {
+        const su = resolveStatusUpdates(loadedCfg.config);
+        if (su.everyMs) defaultEveryMs = su.everyMs;
+      }
+      const everyCheck = validateEveryMs(flags["every-ms"] !== undefined ? flags["every-ms"] : defaultEveryMs);
+      if (!everyCheck.ok) {
+        out({ ok: false, error: everyCheck.error }, 1);
+        return;
+      }
+      const title =
+        (typeof flags.title === "string" && flags.title.trim()) ||
+        `Swarm status: ${runId ? slugFromRunId(runId) : "run"}`;
+      const prompt =
+        (typeof flags.prompt === "string" && flags.prompt.trim()) ||
+        buildStatusPrompt({
+          runId,
+          statePath: statePath && fs.existsSync(statePath) ? statePath : statePath,
+          leads,
+          streamLedgers,
+        });
+      const bindToCurrentThread = flags.bind === "false" ? false : true;
+      const payload = {
+        title,
+        prompt,
+        bindToCurrentThread,
+        schedule: { type: "interval", everyMs: everyCheck.everyMs },
+      };
+      if (flags.enabled === "false") payload.enabled = false;
+      else if (flags.enabled === "true") payload.enabled = true;
+
+      const res = callAcpMcp("schedule_task", payload);
+      if (!res.ok) {
+        out({ ok: false, code: res.code, error: res.error }, 1);
+        return;
+      }
+      const task = res.result || {};
+      const scheduledTaskId = task.scheduledTaskId || task.id || null;
+      let metaPath = null;
+      if (runId && scheduledTaskId && fs.existsSync(RUNS_DIR)) {
+        metaPath = writeScheduleMeta(RUNS_DIR, runId, {
+          scheduledTaskId,
+          runId,
+          title: task.title ?? title,
+          everyMs: everyCheck.everyMs,
+          leads,
+          boundThreadId: task.boundThreadId ?? null,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      out({
+        ok: true,
+        scheduledTaskId,
+        title: task.title ?? title,
+        everyMs: everyCheck.everyMs,
+        boundThreadId: task.boundThreadId ?? null,
+        nextRunAt: task.nextRunAt ?? null,
+        enabled: task.enabled ?? payload.enabled ?? true,
+        ...(metaPath ? { metaPath } : {}),
+        via: "acp-mcp-call",
+      });
+      return;
+    }
+
+    // sub === "update"
+    const existing = runId ? readScheduleMeta(RUNS_DIR, runId) : null;
+    const scheduledTaskId =
+      (typeof flags.id === "string" && flags.id.trim()) || existing?.scheduledTaskId || null;
+    if (!scheduledTaskId) {
+      out(
+        {
+          ok: false,
+          error: runId
+            ? `No saved scheduledTaskId for run ${runId}; pass --id <scheduledTaskId>.`
+            : "Missing --id <scheduledTaskId> or --run <runId>.",
+        },
+        1
+      );
+      return;
+    }
+    const payload = { scheduledTaskId };
+    if (typeof flags.title === "string" && flags.title.trim()) payload.title = flags.title.trim();
+    if (typeof flags.prompt === "string" && flags.prompt.trim()) {
+      payload.prompt = flags.prompt.trim();
+    } else if (leads.length) {
+      payload.prompt = buildStatusPrompt({
+        runId: runId || existing?.runId || null,
+        statePath,
+        leads,
+        streamLedgers,
+      });
+    }
+    if (flags["every-ms"] !== undefined) {
+      const everyCheck = validateEveryMs(flags["every-ms"]);
+      if (!everyCheck.ok) {
+        out({ ok: false, error: everyCheck.error }, 1);
+        return;
+      }
+      payload.schedule = { type: "interval", everyMs: everyCheck.everyMs };
+    }
+    if (flags.enabled === "false") payload.enabled = false;
+    else if (flags.enabled === "true") payload.enabled = true;
+
+    if (Object.keys(payload).length === 1) {
+      out({ ok: false, error: "Nothing to update: pass --lead, --prompt, --title, --every-ms, or --enabled." }, 1);
+      return;
+    }
+
+    const res = callAcpMcp("schedule_task", payload);
+    if (!res.ok) {
+      out({ ok: false, code: res.code, scheduledTaskId, error: res.error }, 1);
+      return;
+    }
+    const task = res.result || {};
+    if (runId && existing) {
+      writeScheduleMeta(RUNS_DIR, runId, {
+        ...existing,
+        ...(payload.title ? { title: payload.title } : {}),
+        ...(payload.schedule?.everyMs ? { everyMs: payload.schedule.everyMs } : {}),
+        ...(leads.length ? { leads } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    out({
+      ok: true,
+      scheduledTaskId,
+      title: task.title ?? payload.title ?? existing?.title ?? null,
+      nextRunAt: task.nextRunAt ?? null,
+      enabled: task.enabled ?? payload.enabled ?? true,
+      via: "acp-mcp-call",
+    });
+    return;
+  }
+
   if (cmd === "finish") {
     const runId = positional[1];
     if (!runId) {
@@ -2390,6 +2636,7 @@ load then; prefer Mode 1 or solo.
     const runIdOf = path.basename(fileName, ".md");
     const baseBranch = fs.readFileSync(src, "utf8").match(/\*\*Git Base:\*\* `([^`@]+)@/)?.[1] || null;
     const viewerStopped = stopViewer(runIdOf);
+    const scheduleStop = stopStatusSchedule(runIdOf);
     // The run's boxes, so the Coordinator lets them go through the box skill that brought them up.
     const runBoxes = readLease(runIdOf)?.machines || [];
     ensureDir(ARCHIVE_DIR);
@@ -2427,6 +2674,11 @@ load then; prefer Mode 1 or solo.
       ...(companions.length ? { companions } : {}),
       ...(streamStatuses.length ? { streams: streamStatuses } : {}),
       ...(viewerStopped !== null ? { viewerStopped } : {}),
+      ...(scheduleStop?.deleted === true
+        ? { scheduleDeleted: true, scheduledTaskId: scheduleStop.scheduledTaskId }
+        : scheduleStop
+          ? { pendingScheduleDelete: scheduleStop }
+          : {}),
       ...(runBoxes.length
         ? { boxes: runBoxes.map((m) => ({ label: m.label, environmentId: m.environmentId })), next: `Release these boxes through the box skill that brought them up, for run ${path.basename(fileName, ".md")}.` }
         : {}),
@@ -2781,7 +3033,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
         maxWorkerLoops,
         maxParallelWorkers: total,
         worktreeForParallelEdits,
-        statusUpdates: resolveStatusUpdates(config),
+        statusUpdates: resolveStatusUpdates(config, runId),
         viewer: resolveViewer(config, runId),
         git,
         integrationBranch,
@@ -2803,7 +3055,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       maxWorkerLoops,
       maxParallelWorkers,
       worktreeForParallelEdits,
-      statusUpdates: resolveStatusUpdates(config),
+      statusUpdates: resolveStatusUpdates(config, runId),
       viewer: resolveViewer(config, runId),
       git,
       integrationBranch,
