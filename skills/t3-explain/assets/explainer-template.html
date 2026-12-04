@@ -1,0 +1,184 @@
+<!doctype html>
+<!--
+  t3-explain template. Copy this file, replace every SAMPLE block with real content, and delete the components you don't use.
+  T3 Code: render as-is. Elsewhere: add class="standalone" to <body>.
+  Colors resolve to the host's theme variables when present (T3 Code) and fall back to the built-in light/dark palette otherwise.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Explainer</title>
+<style>
+  :root {
+    --ex-bg: var(--background, #ffffff);
+    --ex-fg: var(--foreground, #1f2328);
+    --ex-muted: var(--muted-foreground, #59636e);
+    --ex-card: var(--card, #f6f8fa);
+    --ex-border: var(--border, #d1d9e0);
+    --ex-code-bg: var(--code-background, #f6f8fa);
+    --ex-num-bg: var(--secondary, #e6eaef);
+    --ex-num-fg: var(--secondary-foreground, #1f2328);
+    --ex-accent: var(--primary, #0969da);
+    --ex-alt: var(--chart-2, #1a7f64);
+    --ex-ok: var(--success, #1a7f37);
+    --ex-bad: var(--destructive, #cf222e);
+    --ex-warn: var(--warning, #9a6700);
+    --ex-radius: var(--radius, 8px);
+    --ex-sans: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+    --ex-mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ex-bg: var(--background, #0d1117);
+      --ex-fg: var(--foreground, #e6edf3);
+      --ex-muted: var(--muted-foreground, #9198a1);
+      --ex-card: var(--card, #151b23);
+      --ex-border: var(--border, #3d444d);
+      --ex-code-bg: var(--code-background, #151b23);
+      --ex-num-bg: var(--secondary, #262c36);
+      --ex-num-fg: var(--secondary-foreground, #e6edf3);
+      --ex-accent: var(--primary, #4493f8);
+      --ex-alt: var(--chart-2, #3fb9a0);
+      --ex-ok: var(--success, #3fb950);
+      --ex-bad: var(--destructive, #f85149);
+      --ex-warn: var(--warning, #d29922);
+    }
+  }
+
+  body { margin: 0; font-family: var(--ex-sans); color: var(--ex-fg); line-height: 1.5; font-size: 14px; }
+  body.standalone { background: var(--ex-bg); max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
+
+  h2 { font-size: 15px; line-height: 1.4; margin: 28px 0 6px; }
+  h2:first-child { margin-top: 4px; }
+  h2 .n { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; margin-right: 8px;
+          vertical-align: 1px; background: var(--ex-num-bg); color: var(--ex-num-fg); font-size: 12px; }
+  h2 .chip { margin-left: 6px; vertical-align: 2px; }
+  p { margin: 4px 0 10px; color: var(--ex-muted); }
+  code { font-family: var(--ex-mono); font-size: 12.5px; }
+
+  .chip { font: 600 10.5px var(--ex-mono); letter-spacing: .04em; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+  .chip.ok   { background: color-mix(in srgb, var(--ex-ok) 16%, transparent);   color: var(--ex-ok); }
+  .chip.bad  { background: color-mix(in srgb, var(--ex-bad) 16%, transparent);  color: var(--ex-bad); }
+  .chip.warn { background: color-mix(in srgb, var(--ex-warn) 18%, transparent); color: var(--ex-warn); }
+
+  .scroll { overflow-x: auto; }
+  table.cells { border-collapse: separate; border-spacing: 4px; font: 12px var(--ex-mono); }
+  table.cells th { text-align: left; font-weight: 500; color: var(--ex-muted); padding: 2px 6px; white-space: nowrap; }
+  table.cells td { padding: 6px 10px; border-radius: 6px; background: var(--ex-card); border: 1px solid var(--ex-border); white-space: nowrap; }
+  td.missing   { border-style: dashed !important; color: var(--ex-bad); background: transparent !important; }
+  td.dropped   { opacity: .35; text-decoration: line-through; }
+  td.ours      { border-color: var(--ex-accent) !important; color: var(--ex-accent); }
+  td.inherited { border-color: var(--ex-alt) !important; }
+
+  .flow { display: flex; align-items: stretch; margin: 8px 0 4px; }
+  .step { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; background: var(--ex-card); border: 1px solid var(--ex-border);
+          border-radius: var(--ex-radius); padding: 10px 12px; font-size: 13px; }
+  .step b { display: block; font-size: 11px; color: var(--ex-muted); font-weight: 500; margin-bottom: 2px; }
+  .step.bad  { border-color: var(--ex-bad); }
+  .step.good { border-color: var(--ex-ok); }
+  .step.alt  { border-color: var(--ex-alt); }
+  .arrow { align-self: center; padding: 0 6px; color: var(--ex-muted); flex: none; }
+
+  .fork { display: grid; gap: 8px; margin-top: 8px; }
+  .lane { display: flex; align-items: stretch; }
+  .lane .step { flex: 1 1 auto; }
+  .q { flex: 0 1 auto; font: 12px var(--ex-mono); padding: 8px 10px; border-radius: 6px; align-self: center;
+       background: var(--ex-code-bg); border: 1px solid var(--ex-border); overflow-wrap: anywhere; }
+
+  pre.code { margin: 0; padding: 12px 0; background: var(--ex-code-bg); border-radius: var(--ex-radius);
+             overflow-x: auto; font: 12px/1.6 var(--ex-mono); }
+  .ln { display: grid; grid-template-columns: 38px max-content; padding-right: 12px; }
+  .ln > span:first-child { color: var(--ex-muted); text-align: right; padding-right: 12px; user-select: none; opacity: .7; }
+  .ln.hl { background: color-mix(in srgb, var(--ex-accent) 12%, transparent); }
+  .ln.gap > span:last-child { color: var(--ex-muted); }
+  .notes { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin-top: 10px; font-size: 13px; }
+  .notes .tag { font: 600 11px var(--ex-mono); color: var(--ex-accent); padding-top: 2px; white-space: nowrap; }
+
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .panel { border: 1px solid var(--ex-border); border-radius: var(--ex-radius); padding: 12px 14px; min-width: 0; }
+  .panel h3 { margin: 0 0 6px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .panel pre { margin: 0; padding: 10px 12px; background: var(--ex-code-bg); border-radius: 6px; overflow-x: auto; font: 11.5px/1.55 var(--ex-mono); }
+
+  .seq { display: grid; grid-template-columns: max-content 1fr max-content; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .seq .actor { font: 600 12px var(--ex-mono); padding: 4px 8px; border-radius: 6px; background: var(--ex-card); border: 1px solid var(--ex-border); text-align: center; }
+  .seq .msg { border-bottom: 1px solid var(--ex-border); text-align: center; padding-bottom: 2px; position: relative; }
+  .seq .msg::after { content: "▶"; position: absolute; right: -4px; bottom: -8px; font-size: 9px; color: var(--ex-muted); }
+  .seq .msg.back::after { content: "◀"; right: auto; left: -4px; }
+
+  .verified { margin-top: 10px; font-size: 13px; color: var(--ex-muted); }
+
+  @media (max-width: 560px) {
+    .flow, .lane { flex-direction: column; }
+    .arrow { transform: rotate(90deg); align-self: center; padding: 2px 0; }
+    .cols { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- SAMPLE: section with a cell-state table -->
+<h2><span class="n">1</span> How settings are looked up</h2>
+<p>The loader merges the user's file over built-in <b>defaults</b> (the values used when a user sets nothing), then reads each value by section and key.</p>
+<div class="scroll"><table class="cells">
+  <tr><th></th><th>host</th><th>port</th><th>timeout</th><th>retries</th></tr>
+  <tr><th>'server'</th><td>✓</td><td>✓</td><td>✓</td><td class="missing">missing</td></tr>
+</table></div>
+
+<!-- SAMPLE: flow from cause to symptom -->
+<h2><span class="n">2</span> Setting one key wiped the section <span class="chip bad">BLOCKER</span></h2>
+<p>A <b>shallow merge</b> (one that replaces whole top-level sections instead of combining their keys) swapped out the entire <code>server</code> section.</p>
+<div class="flow">
+  <div class="step"><b>user file</b><code>server: { retries: 3 }</code></div>
+  <div class="arrow">→</div>
+  <div class="step"><b>merge</b><code>{ ...defaults, ...user }</code></div>
+  <div class="arrow">→</div>
+  <div class="step bad"><b>result</b><code>server.host</code> is undefined</div>
+  <div class="arrow">→</div>
+  <div class="step bad"><b>symptom</b>the app fails to start</div>
+</div>
+<div class="scroll" style="margin-top:8px"><table class="cells">
+  <tr><th></th><th>host</th><th>port</th><th>timeout</th><th>retries</th></tr>
+  <tr><th>'server'</th><td class="dropped">default</td><td class="dropped">default</td><td class="dropped">default</td><td class="ours">user</td></tr>
+</table></div>
+
+<!-- SAMPLE: fork lanes -->
+<h2><span class="n">3</span> The fix: answer the keys the user set, fall back for the rest <span class="chip ok">VALIDATED</span></h2>
+<p>Each lookup checks the user's section first and only falls back to the default when the key is absent.</p>
+<div class="fork">
+  <div class="lane"><div class="q">server › retries</div><div class="arrow">→</div><div class="step good"><b>user set it</b>use the user's value</div></div>
+  <div class="lane"><div class="q">server › host, port, …</div><div class="arrow">→</div><div class="step alt"><b>user didn't set it</b>use the default</div></div>
+</div>
+
+<!-- SAMPLE: annotated code -->
+<h2><span class="n">4</span> The code, line by line</h2>
+<pre class="code"><div class="ln"><span>12</span><span>function merge(defaults, user) {</span></div><div class="ln hl"><span>13</span><span>  const out = { ...defaults };</span></div><div class="ln hl"><span>14</span><span>  for (const [k, v] of Object.entries(user))</span></div><div class="ln hl"><span>15</span><span>    out[k] = isObject(v) ? merge(defaults[k] ?? {}, v) : v;</span></div><div class="ln"><span>16</span><span>  return out;</span></div><div class="ln"><span>17</span><span>}</span></div></pre>
+<div class="notes">
+  <span class="tag">L13</span><span>Start from a copy of the defaults so nothing is lost.</span>
+  <span class="tag">L14–15</span><span>For each user key, recurse into nested sections instead of replacing them. Plain values overwrite.</span>
+</div>
+
+<!-- SAMPLE: sequence rows -->
+<h2><span class="n">5</span> Who calls whom</h2>
+<div class="seq">
+  <span class="actor">app</span><span class="msg">load()</span><span class="actor">loader</span>
+  <span class="actor">app</span><span class="msg back">merged settings</span><span class="actor">loader</span>
+</div>
+
+<!-- SAMPLE: before / after -->
+<h2><span class="n">6</span> Result</h2>
+<div class="cols">
+  <div class="panel"><h3>Before <span class="chip bad">host lost</span></h3>
+<pre>server:
+  retries: 3</pre></div>
+  <div class="panel"><h3>After <span class="chip ok">merged</span></h3>
+<pre>server:
+  host: localhost
+  port: 8080
+  timeout: 30s
+  retries: 3</pre></div>
+</div>
+<p class="verified">Verified: <code>npm test</code> passes 42/42, including a new case for a partial <code>server</code> section.</p>
+
+</body>
+</html>

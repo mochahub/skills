@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Reusable Agent Skills for T3 Code (t3-swarm, t3-box-router, t3-swarm-setup)",
+  "description": "Reusable Agent Skills for T3 Code (t3-swarm, t3-box-router, t3-swarm-setup, t3-explain)",
   "scripts": {
     "test": "node --test tests/t3-swarm/*.test.mjs tests/t3-box-router/*.test.mjs",
     "test:swarm": "node --test tests/t3-swarm/*.test.mjs",
